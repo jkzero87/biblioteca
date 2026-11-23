@@ -32,7 +32,8 @@ SYSTEM = (
     "Responde SOLO con un objeto JSON en una línea: "
     '{"slug": "...", "titulo": "...", "descripcion": "..."}. '
     "slug: 1 a 3 palabras en español, minúsculas, sin tildes, separadas por guiones, máximo 30 caracteres, "
-    "y al menos una de esas palabras debe aparecer en los títulos de las sesiones. "
+    "y al menos una de esas palabras debe aparecer en el título de MAYOR peso. "
+    "El nombre describe el grupo de mayor peso (el peso es el número de sesiones detrás de cada título). "
     "titulo: máximo 6 palabras. descripcion: UNA línea, máximo 150 caracteres. "
     "Usa solo lo que dicen los títulos dados; no inventes nombres ni cifras."
 )
@@ -114,6 +115,7 @@ def main():
     vec = {c: emb["vectors"][i] for i, c in enumerate(ids)}
     text = {c: str(t) for c, t in zip(ids, emb["texts"])}
     by_id = {n["id"]: n for n in nodes}
+    merged = [m for n in nodes for m in n.get("merges", [])]
 
     def ancestors(n):
         out = set()
@@ -140,13 +142,15 @@ def main():
     log = {"requests": 0, "retries": 0, "pending": [], "prompt_tokens": 0, "completion_tokens": 0}
     for n in sorted((n for n in nodes if n["name_source"] == "pending"), key=lambda n: (n["depth"], n["id"])):
         cards = subtree_cards(n)
-        centroid = np.asarray(n["centroid"])
-        ranked = sorted(cards, key=lambda c: -float(vec[c] @ centroid))
-        shown = ranked[:max(3, min(5, len(ranked)))]
-        card_terms = set().union(*(terms(text[c]) for c in cards))
-        prompt = ("Ruta del tema padre: %s\nTítulos de las sesiones de este tema (%d en total, se muestran %d):\n%s"
-                  % (path(by_id[n["parent"]]), len(cards), len(shown),
-                     "\n".join("- " + text[c].split(" | ")[0][:140] for c in shown)))
+        weight = {c: 1 + sum(1 for m in merged if m["canonical"] == c) for c in cards}
+        ranked = sorted(cards, key=lambda c: (-weight[c], c))
+        shown = ranked[:8]
+        heavy = ranked[0]
+        heavy_terms = terms(text[heavy].split(" | ")[0])
+        prompt = ("Ruta del tema padre: %s\nTítulos de las sesiones de este tema con su peso (%d títulos, %d sesiones en total;"
+                  " se muestran %d, de mayor a menor peso):\n%s"
+                  % (path(by_id[n["parent"]]), len(cards), sum(weight.values()), len(shown),
+                     "\n".join("- (peso %d) %s" % (weight[c], text[c].split(" | ")[0][:140]) for c in shown)))
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
         got, proposals = None, []
         for attempt in range(1 + RETRIES):
@@ -161,12 +165,13 @@ def main():
                 problem = ("El slug «%s» repite el nombre de un tema superior de la ruta. Responde de nuevo el JSON con"
                            " un slug distinto de %s que use al menos una palabra de los títulos."
                            % (cand["slug"], ", ".join(sorted(ancestors(n)))))
-            elif cand and shares_term(cand["slug"], card_terms):
+            elif cand and shares_term(cand["slug"], heavy_terms):
                 got = cand
                 break
             else:
-                problem = ("El slug no comparte ninguna palabra con los títulos. Responde de nuevo el JSON con un slug"
-                           " que use al menos una palabra de los títulos.")
+                problem = ("El slug no comparte ninguna palabra con el título de mayor peso («%s»). Responde de nuevo el"
+                           " JSON con un slug que describa ese grupo y use al menos una de sus palabras."
+                           % text[heavy].split(" | ")[0][:100])
             messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": problem}]
         if got:
             n.update(slug=got["slug"], title=got["title"], description=got["description"], name_source="model")

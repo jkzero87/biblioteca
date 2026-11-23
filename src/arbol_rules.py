@@ -6,11 +6,13 @@
   accents, surrounding punctuation stripped.
 - content_words(text): word tokens minus Spanish and English stop words, normalized the same way.
 - duplicate_verdict(...): the three-condition duplicate rule. Two cards merge only if (a) cosine >= threshold,
-  (b) their entity sets are identical, (c) the Jaccard index of their content words is >= jaccard_min.
-- Test-session rules: a session is a test if its working folder is a listed test folder (path prefix), or one of
-  its user messages matches a literal eval prompt, or its user messages hold fewer than min_content_words
-  content words in total.
-Pure functions except session_user_texts, which reads one session log with zstd.
+  (b) their entity sets are identical (exact after normalization), (c) the typo-tolerant Jaccard index of their
+  content words is >= jaccard_min (fuzzy_jaccard: two words of at least 5 letters match when
+  rapidfuzz.fuzz.ratio >= 85).
+- Real-work veto: a session that wrote or edited a file (write/edit/str_replace-style tools, or bash with >, >>,
+  sed -i, tee, mv, cp, rm) or ran git (real_work_evidence).
+- Probe prompts: normalized equality (or a "{name}" wildcard pattern) with the first user message.
+Pure functions except session_activity / session_user_texts, which read one session log with zstd.
 """
 import json
 import re
@@ -89,25 +91,119 @@ def jaccard(a, b):
     return len(a & b) / len(a | b)
 
 
-def duplicate_verdict(cos, text_a, text_b, cos_min, jaccard_min):
-    """None when the pair passes all three conditions, else the list of failed ones among 'a', 'b', 'c'."""
+FUZZY_RATIO = 85.0
+FUZZY_MIN_LETTERS = 5
+
+
+def _fuzzy_equal(x, y):
+    from rapidfuzz import fuzz
+    letters = lambda w: sum(ch.isalpha() for ch in w)  # noqa: E731
+    return letters(x) >= FUZZY_MIN_LETTERS and letters(y) >= FUZZY_MIN_LETTERS and fuzz.ratio(x, y) >= FUZZY_RATIO
+
+
+def fuzzy_jaccard(a, b):
+    """Jaccard index where two content words also count as equal when both have at least 5 letters and their
+    normalized edit similarity (rapidfuzz.fuzz.ratio) is >= 85. Words are paired one to one: exact matches first,
+    then the best remaining fuzzy pairs. Two empty sets count as identical (1.0)."""
+    if not a and not b:
+        return 1.0
+    exact = a & b
+    rest_a, rest_b = sorted(a - b), sorted(b - a)
+    from rapidfuzz import fuzz
+    pairs = sorted(((fuzz.ratio(x, y), x, y) for x in rest_a for y in rest_b if _fuzzy_equal(x, y)), reverse=True)
+    used_a, used_b, fuzzy = set(), set(), 0
+    for _, x, y in pairs:
+        if x not in used_a and y not in used_b:
+            used_a.add(x)
+            used_b.add(y)
+            fuzzy += 1
+    matches = len(exact) + fuzzy
+    return matches / (len(a) + len(b) - matches)
+
+
+def duplicate_verdict(cos, text_a, text_b, cos_min, jaccard_min, fuzzy=True):
+    """None when the pair passes all three conditions, else the list of failed ones among 'a', 'b', 'c'.
+    fuzzy=False uses the exact Jaccard for (c) (the v3 rule, kept for diagnostics)."""
     failed = []
     if cos < cos_min:
         failed.append("a")
     if entities(text_a) != entities(text_b):
         failed.append("b")
-    if jaccard(content_words(text_a), content_words(text_b)) < jaccard_min:
+    score = (fuzzy_jaccard if fuzzy else jaccard)(content_words(text_a), content_words(text_b))
+    if score < jaccard_min:
         failed.append("c")
     return failed or None
 
 
-def eval_prompt_patterns(prompts):
-    """Compile literal eval prompts; a '{name}' placeholder matches any run of non-space characters."""
-    pats = []
+WRITE_TOOLS = {"write", "edit", "str_replace", "str_replace_editor", "multi_edit", "apply_patch", "notebook_edit"}
+_BASH_WRITE = [
+    ("git", re.compile(r"(?:^|[\s;&|(`])git\s")),
+    ("sed -i", re.compile(r"(?:^|[\s;&|(])sed\s+(?:-[a-zA-Z]*i\b|--in-place)")),
+    ("tee", re.compile(r"(?:^|[\s;&|(])tee\s")),
+    ("mv/cp/rm", re.compile(r"(?:^|[\s;&|(])(?:mv|cp|rm)\s")),
+    # a redirect to a file: > or >> not part of ->, =>, >=, >& and not into /dev/null
+    (">", re.compile(r"(?<![-=<>])>{1,2}(?![=>&])\s*(?!/dev/null\b)[^\s&|;>]")),
+]
+
+
+def real_work_evidence(tool_calls):
+    """First (tool, reason) showing the session wrote or edited a file or ran git, or None.
+
+    tool_calls: (name, arguments-dict) pairs. A bash call counts when its command contains git, sed -i, tee,
+    mv, cp, rm, or a > / >> redirect to anything but /dev/null. Text inside quoted code (python -c "a > b") is
+    not parsed out, so such a command also counts; the veto errs toward real work.
+    """
+    for name, args in tool_calls:
+        if name in WRITE_TOOLS:
+            return name, "tool"
+        if name == "bash":
+            cmd = str((args or {}).get("command") or "")
+            for reason, pat in _BASH_WRITE:
+                if pat.search(cmd):
+                    return name, reason
+    return None
+
+
+def normalize_prompt(text):
+    """Lowercase, no accents, whitespace collapsed, trailing punctuation dropped."""
+    return re.sub(r"[\s.?!¿¡…]+$", "", " ".join(fold(text).split()))
+
+
+def probe_matchers(prompts):
+    """Matchers for normalized probe prompts; '{name}' matches any run of non-space characters."""
+    out = []
     for p in prompts:
-        parts = re.split(r"\{[^}]*\}", " ".join(p.split()))
-        pats.append(re.compile(r"\S+".join(re.escape(x) for x in parts), re.I))
-    return pats
+        parts = re.split(r"\{[^}]*\}", normalize_prompt(p))
+        out.append(re.compile("^" + r"\S+".join(re.escape(x) for x in parts) + "$"))
+    return out
+
+
+def is_probe(first_message, matchers):
+    norm = normalize_prompt(first_message or "")
+    return bool(norm) and any(m.match(norm) for m in matchers)
+
+
+def session_activity(log_path, harness_prefixes):
+    """(user texts, tool calls) of one session log: user-authored message texts and (name, arguments) pairs."""
+    raw = subprocess.run(["zstd", "-dqc", log_path], capture_output=True).stdout.decode("utf-8", "replace")
+    texts, calls = [], []
+    for line in raw.splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # a live session can end in a partial line
+        data = ev.get("data") or {}
+        if ev.get("type") == "tool/call":
+            try:
+                args = json.loads(data.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {"command": str(data.get("arguments"))}
+            calls.append((data.get("name"), args if isinstance(args, dict) else {}))
+        elif ev.get("type") == "user/message" and (data.get("source") or {}).get("kind") == "user":
+            text = "".join(c.get("text", "") for c in data.get("content") or [] if isinstance(c, dict) and c.get("type") == "text")
+            if text.strip() and not text.lstrip().startswith(tuple(harness_prefixes)):
+                texts.append(text)
+    return texts, calls
 
 
 def session_user_texts(log_path, harness_prefixes):
@@ -128,18 +224,3 @@ def session_user_texts(log_path, harness_prefixes):
         if text.strip() and not text.lstrip().startswith(tuple(harness_prefixes)):
             out.append(text)
     return out
-
-
-def test_reason(cwd, user_texts, folders, patterns, min_content_words):
-    """Why a session counts as a test ('folder', 'eval-prompt', 'short'), or None."""
-    path = (cwd or "").rstrip("/")
-    for f in folders:
-        f = f.rstrip("/")
-        if path == f or path.startswith(f + "/"):
-            return "folder"
-    joined = "\n".join(user_texts)
-    if any(p.search(" ".join(joined.split())) for p in patterns):
-        return "eval-prompt"
-    if sum(len(content_words(t)) for t in user_texts) < min_content_words:
-        return "short"
-    return None

@@ -1,6 +1,7 @@
 # Working folder -> project (level 2 of the topic tree, name_source 'rule'). docs/design-arbol.md.
-# folders: first path component under the home directory (from `ls /home/jkzero`) -> project slug, or null for
-# "no project" (the card then descends by content alone). A folder absent from this list also means no project.
+# folders: a path relative to the home directory -> project slug, or null for "no project" (the card then descends
+# by content alone). The longest matching path wins, so a sub-folder can override its parent. A folder absent from
+# this list also means no project.
 home: /home/jkzero
 folders:
   deepseek-harness: deepseek-harness
@@ -31,7 +32,11 @@ folders:
   odin3-nfsu2-backup-20261107: odin-3
   odin3-nfsu2-build: odin-3
   esp32cam: esp32-cam
+  # No project (owner, 2026-11-23): these descend by content alone.
   dsh-scratch: null
+  Documents/deepseek-harness/default-workspace: null
+  deepseek-harness-worktrees/q-desktop-T2: null
+  deepseek-harness-worktrees/q-desktop-T4: null
   "": null
 projects:
   deepseek-harness:

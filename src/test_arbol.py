@@ -289,16 +289,35 @@ class EntityRuleTest(unittest.TestCase):
         self.assertEqual(self.r.jaccard(set(), set()), 1.0)
         self.assertAlmostEqual(self.r.jaccard({"a", "b"}, {"b", "c"}), 1 / 3)
 
-    def test_test_session_rules(self):
-        pats = self.r.eval_prompt_patterns(["How many times is result_score defined in {sandbox}/research.py?"])
-        self.assertEqual(self.r.test_reason("/home/j/dsh-scratch/x", ["arregla el disco duro externo ahora mismo"],
-                                            ["/home/j/dsh-scratch"], pats, 5), "folder")
-        self.assertIsNone(self.r.test_reason("/home/j/dsh-scratchpad", ["arregla el disco duro externo ahora mismo"],
-                                             ["/home/j/dsh-scratch"], pats, 5))
-        self.assertEqual(self.r.test_reason("/x", ["How many times is result_score defined in /tmp/agente_eval_1/research.py?"],
-                                            [], pats, 5), "eval-prompt")
-        self.assertEqual(self.r.test_reason("/x", ["hola", "dime algo"], [], pats, 5), "short")
-        self.assertIsNone(self.r.test_reason("/x", ["revisa el uso de disco del portátil y resume"], [], pats, 5))
+    def test_typo_tolerant_jaccard_in_c(self):
+        a, b = "quien es el presidente de colombia?", "quien es el rpesidente de colombia?"
+        self.assertIsNone(self.verdict(a, b))
+        self.assertEqual(self.r.fuzzy_jaccard({"rpesidente", "colombia"}, {"presidente", "colombia"}), 1.0)
+        self.assertLess(self.r.jaccard({"rpesidente", "colombia"}, {"presidente", "colombia"}), 0.6)
+        # short words (< 5 letters) never match fuzzily
+        self.assertEqual(self.r.fuzzy_jaccard({"rock"}, {"rocs"}), 0.0)
+
+    def test_entities_stay_exact_in_b(self):
+        self.assertIn("b", self.verdict("¿Quién preside Colombia hoy?", "¿Quién preside Columbia hoy?"))
+        self.assertNotEqual(self.r.entities("Vive en Colombia"), self.r.entities("Vive en Columbia"))
+
+    def test_real_work_veto(self):
+        v = self.r.real_work_evidence
+        self.assertEqual(v([("edit", {"file_path": "x"})]), ("edit", "tool"))
+        self.assertEqual(v([("bash", {"command": "cd repo && git commit -m x"})]), ("bash", "git"))
+        self.assertEqual(v([("bash", {"command": "echo hi >> notes.md"})]), ("bash", ">"))
+        self.assertEqual(v([("bash", {"command": "sed -i 's/a/b/' f.txt"})]), ("bash", "sed -i"))
+        self.assertEqual(v([("bash", {"command": "rm -f out.log"})]), ("bash", "mv/cp/rm"))
+        self.assertIsNone(v([("bash", {"command": "ls -la 2>&1 | grep x > /dev/null"})]))
+        self.assertIsNone(v([("read", {"path": "x"}), ("web_search", {"query": "git"})]))
+
+    def test_probe_prompts(self):
+        m = self.r.probe_matchers(["Describe brevemente esta foto.",
+                                   "How many times is result_score defined in {sandbox}/research.py?"])
+        self.assertTrue(self.r.is_probe("describe   brevemente esta foto", m))
+        self.assertTrue(self.r.is_probe("How many times is result_score defined in /tmp/agente_eval_1/research.py?", m))
+        self.assertFalse(self.r.is_probe("Describe esta foto con detalle", m))
+        self.assertFalse(self.r.is_probe("", m))
 
 
 class PrecomputedGroupingTest(unittest.TestCase):

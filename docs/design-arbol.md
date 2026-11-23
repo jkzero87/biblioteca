@@ -1,6 +1,6 @@
 # Design: the topic tree (árbol)
 
-Status: approved by the owner on 2026-11-23. Phase 1 (initial tree) is implemented on branch `feat/arbol`, as revised by the owner's decisions of the same day (v2 and v3, below). Phases 2-4 are not implemented.
+Status: approved by the owner on 2026-11-23. Phase 1 (initial tree) is implemented on branch `feat/arbol`, as revised by the owner's decisions of the same day (v2, v3 and v4, below). Phases 2-4 are not implemented.
 
 ## Why
 
@@ -36,25 +36,26 @@ The library's cards are found only by exact words (two-level FTS5). The model do
    - Vectors are L2-normalized; similarity is cosine. Queries (phase 4) use `"query: "`.
    - `first_message` is the first non-empty user message. A session with no user message has an empty one.
    - The tooling runs from its own `.venv` (`requirements.txt`, exact versions, torch CPU build).
-2. **Test sessions first** (v3, `config/test_sessions.yaml`). Before any cosine is computed, a card goes to `pruebas-y-evaluaciones` when its session matches one of these rules:
-   - its working folder is a listed test folder, or a folder under one;
-   - one of its user messages matches a literal eval prompt (from `~/data-engineer-prep/llm/chimi/eval/tasks.py`; `{sandbox}` matches any path);
-   - its user messages hold fewer than 5 content words in total.
+2. **Test sessions first, by behaviour** (v4, `config/test_sessions.yaml`). Before any cosine descent:
+   - **Veto, first:** a session that wrote or edited a file (write, edit, str_replace-style tools, or bash with `>`, `>>`, `sed -i`, `tee`, `mv`, `cp`, `rm`; redirects into `/dev/null` and `>&` excluded) or ran git is real work and never goes to `pruebas-y-evaluaciones`.
+   - **Otherwise it is a test when** its global duplicate group (the duplicate rule of step 4, over all cards) holds 3 or more sessions, or its user messages hold fewer than 5 content words, or its first message matches a probe prompt. Probe prompts are compared normalized; they are the chimi eval prompts of `tasks.py` and "Describe brevemente esta foto.".
+   - There is no folder rule. `dsh-scratch`, `default-workspace`, `q-desktop-T2` and `q-desktop-T4` are "no project" in `config/aliases.yaml` and descend by content.
 3. **Top-down placement** (`src/arbol_place.py`):
    - Level 1 is the owner's skeleton: seven domains with descriptions and keywords.
    - Level 2 holds the projects of `config/aliases.yaml` (working folder → project → domain), plus one `general` node per domain for cards that match none of its projects.
    - At each level a card takes the child whose description embedding has the highest cosine with it.
+   - `config/aliases.yaml` maps paths relative to the home directory; the longest matching path wins, so a sub-folder can override its parent.
    - The folder prior (`folder_prior`, +0.02) breaks ties only. It is added to the folder's project and domain only when the card's content cosine with that project is already at or above `folder_prior_min_cosine`. With `auto`, that threshold is calibrated on every run: positives are cards with a folder project that touched files inside the project's folders, negatives are the rest, and the threshold maximizes Youden's J.
    - Nodes without cards are not created. `human` nodes are exempt from the 2-to-8-children rule.
 4. **Duplicates** (v3). Two cards of the same node merge only when all three conditions hold, compared on their first user messages:
    - (a) the e5 cosine is ≥ `duplicate_cosine` (0.92);
    - (b) the entity sets are identical: proper names (a capitalized word that is not all capitals and does not start a sentence, plus acronyms in text not written all in capitals), numbers, paths, file names and identifiers (tokens with `_ - . /` or a digit, or camelCase), all lowercased and without accents;
-   - (c) the Jaccard index of content words (Spanish and English stop words removed) is ≥ `duplicate_jaccard` (0.60).
+   - (c) the Jaccard index of content words (Spanish and English stop words removed) is ≥ `duplicate_jaccard` (0.60). Typos are tolerated (v4): two content words of at least 5 letters count as equal when `rapidfuzz.fuzz.ratio` is ≥ 85, paired one to one with exact matches first. The entities of (b) still need exact equality after normalization.
    Groups use complete linkage: every pair of a group meets the three conditions. The group's earliest card is the canonical one, and the others go to `card_merge`; no session or card row is deleted.
 5. **Leaf splits.** Ward clustering is used only to split a leaf holding more than `placement.max_leaf_cards` (8) canonical cards into 2 to 8 topics. k is chosen by cosine silhouette, on vectors centered on the leaf's mean. Nothing goes deeper than level 4.
 6. **Names** (`src/arbol_name.py`). The 27B (:8092, `reasoning_effort: none`) names only levels 3 and 4, one node per request, top-down.
-   - The prompt carries the parent's path and the titles of 3 to 5 of the node's cards.
-   - The slug must differ from every ancestor's slug (v3) and must share a term with the node's cards.
+   - The prompt carries the parent's path and the node's titles with their weight, heaviest first, at most 8. A title's weight is its canonical card plus the duplicates merged behind it. The name must describe the heaviest group (v4).
+   - The slug must differ from every ancestor's slug (v3) and must share a term with the heaviest title (v4).
    - An invalid answer is retried up to twice; after that the node stays `pending` (`pendiente-<id>`) and is listed for the owner.
 7. **Report** (`src/arbol_report.py`):
    - The tree, the merged groups and the rejected pairs with the condition that rejected them, the content of `pruebas-y-evaluaciones`, the prior calibration and the worst-fitting cards.

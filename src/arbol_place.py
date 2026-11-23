@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Topic tree v3: top-down placement of the cards (docs/design-arbol.md).
 
-1. Test sessions first: a card whose session matches config/test_sessions.yaml (test folder, literal eval
-   prompt, or fewer than min_content_words content words across its user messages) goes to the
-   'pruebas-y-evaluaciones' domain before any cosine is computed.
+1. Test sessions first, by behaviour (config/test_sessions.yaml): a session that wrote or edited a file or ran
+   git is vetoed and never a test. Any other card is a test when its global duplicate group (the duplicate rule
+   below, over all cards) has >= min_group_sessions sessions, or its user messages hold fewer than
+   min_content_words content words, or its first message matches a probe prompt. Tests go to
+   'pruebas-y-evaluaciones' before any cosine descent.
 2. Level 1 is fixed (config/skeleton.yaml, name_source 'human'). Level 2 holds the projects of
    config/aliases.yaml (name_source 'rule') plus a 'general' node per domain. Nodes without cards are not created.
 3. Every other card descends by content: at each level it takes the child whose description embedding has the
@@ -87,13 +89,13 @@ def complete_groups(cards, ok):
     return out
 
 
-def merge_duplicates(cards, vec, start, text, cos_min, jaccard_min, conditions="abc"):
-    """Duplicate groups in one node under the chosen conditions ('abc' is the rule; subsets are diagnostics).
-
-    Returns (canonicals, merges); the canonical card of a group is its earliest card.
+def merge_duplicates(cards, vec, start, text, cos_min, jaccard_min, conditions="abc", fuzzy=True):
+    """Duplicate groups in one node under the chosen conditions ('abc' is the rule; subsets are diagnostics;
+    fuzzy=False is the v3 exact-Jaccard rule). Returns (canonicals, merges); the canonical is the earliest card.
     """
     def ok(a, b):
-        failed = arbol_rules.duplicate_verdict(float(vec[a] @ vec[b]), text[a], text[b], cos_min, jaccard_min) or []
+        failed = arbol_rules.duplicate_verdict(float(vec[a] @ vec[b]), text[a], text[b], cos_min, jaccard_min,
+                                               fuzzy=fuzzy) or []
         return not any(c in conditions for c in failed)
     canonicals, merges = [], []
     for members in complete_groups(sorted(cards), ok):
@@ -165,23 +167,44 @@ def main():
     folders_of = {p: [f for f, q in folders.items() if q == p and f] for p in projects}
 
     def folder_project(c):
-        path = cwd.get(c) or ""
-        if path.rstrip("/") == home.rstrip("/"):
+        """Project of the longest folders entry that is the card's cwd or one of its parents (relative to home)."""
+        path = (cwd.get(c) or "").rstrip("/")
+        if path == home.rstrip("/"):
             return folders.get("")
         if not path.startswith(home):
             return None
-        return folders.get(path[len(home):].split("/")[0])
+        rel = path[len(home):]
+        best = None
+        for key in folders:
+            if key and (rel == key or rel.startswith(key + "/")) and (best is None or len(key) > len(best)):
+                best = key
+        return folders[best] if best is not None else None
 
-    # 1. test routing, before any cosine
-    patterns = arbol_rules.eval_prompt_patterns(tests.get("eval_prompts") or [])
-    test_of, short_words = {}, {}
+    # 1. test routing by behaviour, before any cosine descent
+    cos_min, jac_min = float(cfg["duplicate_cosine"]), float(cfg["duplicate_jaccard"])
+    matchers = arbol_rules.probe_matchers(tests.get("probe_prompts") or [])
+    veto, short_words, why_test, test_of = {}, {}, {}, {}
     for c in ids:
         src = rows[c][4]
-        texts = arbol_rules.session_user_texts(src, HARNESS_PREFIXES) if src and os.path.exists(src) else []
+        texts, calls = arbol_rules.session_activity(src, HARNESS_PREFIXES) if src and os.path.exists(src) else ([], [])
         short_words[c] = sum(len(arbol_rules.content_words(t)) for t in texts)
-        reason = arbol_rules.test_reason(cwd[c], texts, tests.get("folders") or [], patterns, int(tests["min_content_words"]))
-        if reason:
-            test_of[c] = reason
+        ev = arbol_rules.real_work_evidence(calls)
+        if ev:
+            veto[c] = "%s:%s" % ev
+    global_groups = complete_groups(ids, lambda a, b: arbol_rules.duplicate_verdict(
+        float(vec[a] @ vec[b]), first[a], first[b], cos_min, jac_min) is None)
+    group_size = {c: len(g) for g in global_groups for c in g}
+    for c in ids:
+        conds = []
+        if group_size[c] >= int(tests["min_group_sessions"]):
+            conds.append("duplicate-group")
+        if short_words[c] < int(tests["min_content_words"]):
+            conds.append("short")
+        if arbol_rules.is_probe(first[c], matchers):
+            conds.append("probe")
+        why_test[c] = conds
+        if conds and c not in veto:
+            test_of[c] = conds[0]
 
     domains = skel["domains"]
     dom_vec = {d["slug"]: embed(node_text(d["title"], d["description"], d.get("keywords", []))) for d in domains}
@@ -192,8 +215,10 @@ def main():
     setting = cfg.get("folder_prior_min_cosine", "auto")
     tau = calib["threshold"] if setting == "auto" else float(setting)
     prior = float(cfg["folder_prior"])
-    stats = {"cards": len(ids), "test_routed": len(test_of),
-             "test_reasons": {r: sum(1 for v in test_of.values() if v == r) for r in ("folder", "eval-prompt", "short")},
+    stats = {"cards": len(ids), "test_routed": len(test_of), "vetoed_real_work": len(veto),
+             "veto_stopped": sum(1 for c in veto if why_test[c]),
+             "test_first_condition": {r: sum(1 for v in test_of.values() if v == r) for r in ("duplicate-group", "short", "probe")},
+             "test_any_condition": {r: sum(1 for c in test_of if r in why_test[c]) for r in ("duplicate-group", "short", "probe")},
              "folder_project": sum(1 for c in ids if fp[c] and c not in test_of),
              "prior_applied": 0, "prior_changed_domain": 0, "prior_changed_project": 0, "prior_threshold": tau,
              "prior_calibration": calib}
@@ -229,7 +254,6 @@ def main():
     # The root slug never appears in paths; it must not repeat any descendant's slug (no project is called raiz).
     root = add(None, 0, "raiz", "Raíz", "Raíz: todos los temas.", "rule")
     max_leaf, max_children, max_depth = int(cfg["max_leaf_cards"]), int(cfg["max_children"]), int(cfg["max_depth"])
-    cos_min, jac_min = float(cfg["duplicate_cosine"]), float(cfg["duplicate_jaccard"])
 
     def fill(node, canonicals):
         if len(canonicals) <= max_leaf or node["depth"] >= max_depth:
@@ -243,7 +267,7 @@ def main():
         for _, members in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[1][0])):
             fill(add(node["id"], node["depth"] + 1, None, None, None, "pending"), members)
 
-    all_merges, variants, rejected = [], {"a": 0, "ab": 0, "ac": 0, "abc": 0}, []
+    all_merges, variants, rejected, fuzzy_new = [], {"a": 0, "ab": 0, "ac": 0, "abc": 0, "abc_exact": 0}, [], []
     for d in domains:
         dom_cards = [c for c in ids if placed[c][0] == d["slug"]]
         if not dom_cards:
@@ -260,8 +284,9 @@ def main():
                 pv = projects[proj]
                 pn = add(dn["id"], 2, proj, pv["title"], pv["description"], "rule", folders_of[proj])
             members = sorted(groups[proj])
-            for cond in variants:  # diagnostics: merges each condition subset would make in this node
+            for cond in ("a", "ab", "ac", "abc"):  # diagnostics: merges each condition subset would make here
                 variants[cond] += len(merge_duplicates(members, vec, start, first, cos_min, jac_min, cond)[1])
+            variants["abc_exact"] += len(merge_duplicates(members, vec, start, first, cos_min, jac_min, "abc", fuzzy=False)[1])
             for i, a in enumerate(members):  # pairs that pass (a) but fail the rule
                 for b in members[i + 1:]:
                     cos = float(vec[a] @ vec[b])
@@ -270,6 +295,10 @@ def main():
                         rejected.append({"a": a, "b": b, "cos": round(cos, 4), "failed": failed,
                                          "node": "%s/%s" % (d["slug"], pn["slug"])})
             canonicals, merges = merge_duplicates(members, vec, start, first, cos_min, jac_min)
+            for m in merges:  # merged only thanks to the typo-tolerant Jaccard
+                if arbol_rules.duplicate_verdict(m["cosine"], first[m["card"]], first[m["canonical"]], cos_min, jac_min,
+                                                 fuzzy=False):
+                    fuzzy_new.append(m)
             all_merges += merges
             fill(pn, canonicals)
     leaf_of = {c: n["id"] for n in nodes for c in n["cards"]}
@@ -288,7 +317,7 @@ def main():
     stats.update({"nodes": len(nodes), "merged_cards": len(all_merges),
                   "merge_groups": len({m["canonical"] for m in all_merges}),
                   "merged_by_conditions": variants,
-                  "rejected_pairs": len(rejected),
+                  "rejected_pairs": len(rejected), "fuzzy_new_merges": len(fuzzy_new),
                   "rejected_by": {k: sum(1 for r in rejected if "".join(r["failed"]) == k) for k in ("b", "c", "bc")},
                   "per_depth": {str(k): sum(1 for n in nodes if n["depth"] == k) for k in range(max_depth + 1)},
                   "leaves": sum(1 for n in nodes if not n["children"]),
@@ -296,7 +325,8 @@ def main():
                   "to_name": sum(1 for n in nodes if n["name_source"] == "pending")})
     out = {"model": str(emb["model"]), "revision": str(emb["revision"]),
            "embeddings": os.path.join(args.dir, "embeddings.npz"), "config": {"placement": cfg}, "stats": stats,
-           "test_routing": test_of, "short_words": short_words, "rejected_pairs": rejected, "nodes": nodes}
+           "test_routing": test_of, "test_conditions": why_test, "veto": veto, "short_words": short_words,
+           "global_group_size": group_size, "rejected_pairs": rejected, "fuzzy_new_merges": fuzzy_new, "nodes": nodes}
     json.dump(out, open(args.out or os.path.join(args.dir, "tree_v2_unnamed.json"), "w"), ensure_ascii=False)
     print(json.dumps(stats, ensure_ascii=False))
     return 0

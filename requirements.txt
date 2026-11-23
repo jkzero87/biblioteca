@@ -30,6 +30,7 @@ pydantic==2.14.4
 pydantic_core==2.50.5
 Pygments==2.21.0
 PyYAML==6.0.3
+rapidfuzz==3.14.6
 regex==2026.11.19
 rich==15.0.0
 safetensors==0.8.0

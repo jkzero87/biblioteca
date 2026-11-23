@@ -36,6 +36,8 @@ def main():
     ap.add_argument("--tree", default=os.path.join(ROOT, "data", "arbol", "tree_v2.json"))
     ap.add_argument("--before-merges", type=int)
     ap.add_argument("--before-groups", type=int)
+    ap.add_argument("--follow-cards", help="previous report whose dsh-scratch real-work list to follow (v3)")
+    ap.add_argument("--config", default=os.path.join(ROOT, "config"))
     args = ap.parse_args()
     con = sqlite3.connect("file:%s?mode=ro" % args.db, uri=True)
     nodes = {r[0]: r for r in con.execute(
@@ -189,25 +191,64 @@ def main():
             w("| %d | %.3f | %s | «%s» | «%s» |\n" % (i + 1, r["cos"], names["".join(r["failed"])], msg(r["a"], 60), msg(r["b"], 60)))
 
         w("\n## Contenido de pruebas-y-evaluaciones\n\n")
-        reasons = {}
-        for c, why in routing.items():
-            reasons.setdefault(why, []).append(c)
-        w("%d tarjetas enrutadas antes del descenso: %s.\n\n" % (len(routing), ", ".join(
-            "%s %d" % (k, len(v)) for k, v in sorted(reasons.items()))))
-        w("| Motivo | Carpeta | Tarjetas | Ejemplos (canónicas, primer mensaje) |\n|---|---|---|---|\n")
-        by_folder = {}
-        for c, why in routing.items():
-            by_folder.setdefault((why, cwd.get(c) or "?"), []).append(c)
-        for (why, folder), cs in sorted(by_folder.items(), key=lambda kv: (kv[0][0], -len(kv[1]))):
-            ex = sorted({msg(c, 45) for c in cs if c in linked})[:4]
-            w("| %s | `%s` | %d | %s |\n" % (why, folder.replace("/home/jkzero", "~"), len(cs), " · ".join("«%s»" % e for e in ex)))
-        w("\nTarjetas de trabajo real que la regla de carpeta mete en pruebas (canónicas de `~/dsh-scratch` con al menos 12"
-          " palabras de contenido en sus mensajes):\n\n")
-        sw = tree.get("short_words", {})
-        real = sorted((c for c, why in routing.items() if why == "folder" and c in linked and sw.get(c, 0) >= 12
-                       and (cwd.get(c) or "").startswith("/home/jkzero/dsh-scratch")), key=lambda c: start.get(c) or "")
-        for c in real:
-            w("- `%s` %s · %s: «%s»\n" % (c[8:16], (start.get(c) or "")[:10], path(linked[c]), msg(c, 90)))
+        conds = tree.get("test_conditions", {})
+        veto = tree.get("veto", {})
+        w("%d tarjetas entran a pruebas antes del descenso. El veto de trabajo real va primero: %d sesiones escribieron o"
+          " editaron un archivo o ejecutaron git, y %d de ellas cumplían alguna condición de prueba (las detuvo el veto).\n\n"
+          % (len(routing), len(veto), sum(1 for c in veto if conds.get(c))))
+        w("| Condición | Entraron por ella (primera que cumple) | La cumplen (pueden cumplir varias) |\n|---|---|---|\n")
+        for k, name in (("duplicate-group", "grupo de duplicados con 3 o más sesiones"), ("short", "menos de 5 palabras de contenido"),
+                        ("probe", "primer mensaje = prompt de sondeo")):
+            w("| %s | %d | %d |\n" % (name, sum(1 for v in routing.values() if v == k), sum(1 for c in routing if k in conds.get(c, []))))
+        for k, name in (("duplicate-group", "Por grupo de duplicados (≥ 3 sesiones)"), ("short", "Por menos de 5 palabras de contenido"),
+                        ("probe", "Por prompt de sondeo")):
+            cs = [c for c, v in routing.items() if v == k]
+            w("\n### %s — %d tarjetas\n\n" % (name, len(cs)))
+            seen = {}
+            for c in cs:
+                key = msg(c, 70)
+                seen.setdefault(key, []).append(c)
+            for key, members in sorted(seen.items(), key=lambda kv: -len(kv[1])):
+                w("- ×%d «%s» → %s\n" % (len(members), key, ", ".join(sorted({path(node_of[c]) for c in members}))))
+        stopped = [c for c in veto if conds.get(c)]
+        w("\n### Detenidas por el veto (cumplían una condición de prueba pero hicieron trabajo real) — %d\n\n" % len(stopped))
+        for c in sorted(stopped, key=lambda c: start.get(c) or ""):
+            w("- `%s` %s · %s · condición %s · evidencia `%s` → %s\n" % (c[8:16], (start.get(c) or "")[:10], msg(c, 70),
+              "/".join(conds[c]), veto[c], path(node_of[c])))
+        if args.follow_cards and os.path.exists(args.follow_cards):
+            import re as _re
+            prev = open(args.follow_cards).read()
+            sect = prev.split("Tarjetas de trabajo real que la regla de carpeta mete en pruebas")[1].split("\n## ")[0]
+            short_ids = _re.findall(r"- `([0-9a-f]{8})`", sect)
+            full = {c[8:16]: c for c in node_of}
+            w("\n## Las 20 tarjetas de dsh-scratch de la v3: nuevo destino\n\n| # | Tarjeta | Fecha | Destino v4 | Veto | Primer mensaje |\n|---|---|---|---|---|---|\n")
+            for i, sid in enumerate(short_ids):
+                c = full.get(sid)
+                if c is None:
+                    continue
+                w("| %d | `%s` | %s | %s | %s | «%s» |\n" % (i + 1, sid, (start.get(c) or "")[:10], path(node_of[c]),
+                  veto.get(c, "—"), msg(c, 60)))
+        fz = tree.get("fuzzy_new_merges", [])
+        w("\n## Fusiones nuevas por la tolerancia a erratas\n\nFusiones del árbol v4 que la condición c) exacta (v3) habría"
+          " rechazado: **%d** (fusiones totales con c) exacta en los mismos nodos: %d; con erratas: %d).\n\n"
+          % (len(fz), stats.get("merged_by_conditions", {}).get("abc_exact", 0), stats.get("merged_by_conditions", {}).get("abc", 0)))
+        for m in fz[:10]:
+            w("- «%s» ⇐ «%s» (cos %.3f)\n" % (msg(m["canonical"], 70), msg(m["card"], 70), m["cosine"]))
+        import yaml
+        aliases = yaml.safe_load(open(os.path.join(args.config, "aliases.yaml")))
+        owner = {"deepseek-harness-worktrees", "dsh-scratch", "", "Documents/deepseek-harness/default-workspace",
+                 "deepseek-harness-worktrees/q-desktop-T2", "deepseek-harness-worktrees/q-desktop-T4"}
+        w("\n## Nivel 2 y correspondencias de aliases.yaml (para revisar)\n\n### Descripciones de los nodos de nivel 2\n\n"
+          "| Nodo | Título | Descripción | Origen | Tarjetas | Revisar |\n|---|---|---|---|---|---|\n")
+        for nid in sorted((n for n, r in nodes.items() if r[5] == 2), key=lambda n: path(n)):
+            r = nodes[nid]
+            origin = "aliases.yaml (escrita por Claude)" if r[2] in aliases["projects"] else "regla (general)"
+            w("| %s | %s | %s | %s | %d |  |\n" % (path(nid), r[3], r[4], origin, len(subtree(nid))))
+        w("\n### Carpeta → proyecto\n\n| Carpeta (relativa a ~) | Proyecto | Dominio | Quién la escribió | Revisar |\n|---|---|---|---|---|\n")
+        for folder, proj in aliases["folders"].items():
+            dom = aliases["projects"][proj]["domain"] if proj else "—"
+            w("| `%s` | %s | %s | %s |  |\n" % (folder or "(home)", proj or "sin proyecto", dom,
+                                                 "Juan" if folder in owner else "Claude"))
 
         cal = stats.get("prior_calibration", {})
         if cal:
