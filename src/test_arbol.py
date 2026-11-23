@@ -407,6 +407,104 @@ class TaxonomyConstraintTest(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(TREE) and os.path.exists(REAL_DB), "needs data/arbol/tree_v2.json and library.db")
+class PathSignalTest(unittest.TestCase):
+    """v6: writes inside a project folder fix the project; reads hint; listing commands do not count."""
+
+    HOME = "/home/u/"
+    FOLDERS = {"models": "modelo-local", "jira-rag": "jira-rag", "deepseek-harness": "deepseek-harness"}
+
+    def signals(self, calls, cwd="/home/u"):
+        import tnt_lib
+        return tnt_lib.path_signals([(c["name"], c["input"]) for c in calls], cwd, self.HOME, self.FOLDERS)
+
+    def test_disk_usage_over_models_fixes_nothing(self):
+        s = self.signals([{"name": "bash", "input": {"command": "du -sh ~/models/* | sort -h; df -h ~/models"}},
+                          {"name": "bash", "input": {"command": "ls ~/models && find ~/models -size +1G && tree ~/models"}}])
+        self.assertEqual(s["fixed"], [])
+        self.assertEqual(s["hints"], [])
+
+    def test_redirect_inside_project_fixes_it_and_git_is_seen(self):
+        s = self.signals([{"name": "bash", "input": {"command": "cd ~/jira-rag && python3 x.py > out.json && git status"}}])
+        self.assertEqual(s["fixed"], ["jira-rag"])
+        self.assertTrue(s["used_git"])
+
+    def test_reads_are_hints_only(self):
+        s = self.signals([{"name": "read", "input": {"file_path": "/home/u/deepseek-harness/README.md"}},
+                          {"name": "bash", "input": {"command": "cat ~/models/notes.txt"}}])
+        self.assertEqual(s["fixed"], [])
+        self.assertEqual(s["hints"], ["deepseek-harness", "modelo-local"])
+
+    def test_edit_tool_and_cp_destination_fix(self):
+        s = self.signals([{"name": "edit", "input": {"file_path": "/home/u/deepseek-harness/a.ts"}},
+                          {"name": "bash", "input": {"command": "cp a.txt ~/models/b.txt"}}])
+        self.assertEqual(s["fixed"], ["deepseek-harness", "modelo-local"])
+
+    def test_dev_null_is_not_a_write(self):
+        s = self.signals([{"name": "bash", "input": {"command": "cd ~/models && ls > /dev/null"}}])
+        self.assertEqual(s["fixed"], [])
+
+
+class TestRuleOrderTest(unittest.TestCase):
+    """v6: veto, then duplicate group or probe, then empty or short, then the summary's tipo."""
+
+    def rule(self, **kw):
+        import tnt_v6
+        args = {"veto": False, "group_size": 1, "is_probe": False, "words": 20, "tipo": "consulta", "min_words": 5}
+        args.update(kw)
+        return tnt_v6.test_rule(**args)
+
+    def test_veto_beats_every_test_rule(self):
+        self.assertEqual(self.rule(veto=True, group_size=5, is_probe=True, words=None, tipo="prueba"), (False, "rule:veto"))
+
+    def test_duplicate_group_beats_consulta(self):
+        self.assertEqual(self.rule(group_size=3), (True, "rule:duplicate-group"))
+        self.assertEqual(self.rule(group_size=2), (False, None))
+
+    def test_probe_empty_and_short(self):
+        self.assertEqual(self.rule(is_probe=True), (True, "rule:probe"))
+        self.assertEqual(self.rule(words=None), (True, "rule:empty"))
+        self.assertEqual(self.rule(words=4), (True, "rule:short"))
+
+    def test_tipo_decides_only_when_no_rule_applies(self):
+        self.assertEqual(self.rule(tipo="prueba"), (True, "ficha:prueba"))
+        self.assertEqual(self.rule(tipo="trabajo"), (False, None))
+
+    def test_probe_prompt_variants_match(self):
+        import arbol_rules
+        m = arbol_rules.probe_matchers(["Describe brevemente esta foto."])
+        self.assertTrue(arbol_rules.is_probe("describe   brevemente ESTA foto", m))
+        self.assertFalse(arbol_rules.is_probe("describe esta foto de mi gato con detalle", m))
+
+
+class SplitConstraintTest(unittest.TestCase):
+    def test_split_proposals(self):
+        import tnt_v6
+        sub = lambda *slugs: {"subtemas": [{"slug": s, "titulo": s, "descripcion": "una línea"} for s in slugs]}
+        self.assertEqual(tnt_v6.split_problems(sub("a", "b"), {"x"}), [])
+        self.assertTrue(tnt_v6.split_problems(sub("a"), set()))
+        self.assertTrue(tnt_v6.split_problems(sub("a", "b", "c", "d", "e"), set()))
+        self.assertTrue(tnt_v6.split_problems(sub("a", "consultas-generales"), {"consultas-generales"}))
+        self.assertTrue(tnt_v6.split_problems(sub("a", "a"), set()))
+        self.assertTrue(tnt_v6.split_problems(sub("a", "Bad_Slug"), set()))
+
+
+class CheapCalibrationTest(unittest.TestCase):
+    def test_threshold_is_the_lowest_reaching_target(self):
+        import numpy as np
+        import tnt_cheap
+        labels = ["a", "a", "b", "b", "a"]
+        truth = ["a", "a", "a", "b", "b"]
+        conf = np.array([0.9, 0.8, 0.3, 0.7, 0.2])
+        t, acc, frac = tnt_cheap.calibrate(labels, conf, truth, target=0.9)
+        self.assertEqual((t, acc, frac), (0.7, 1.0, 0.6))
+        self.assertEqual(tnt_cheap.calibrate(["b"], np.array([0.5]), ["a"]), (None, None, 0.0))
+
+    def test_level2_cut(self):
+        import tnt_cheap
+        self.assertEqual(tnt_cheap.level2("ia-local/biblioteca/fase-4/cierre"), "ia-local/biblioteca")
+        self.assertEqual(tnt_cheap.level2("universidad"), "universidad")
+
+
 class StoredTreeTest(unittest.TestCase):
     def test_built_tree_stores_cleanly_on_a_copy(self):
         d = tempfile.mkdtemp()

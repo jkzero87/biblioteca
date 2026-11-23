@@ -226,3 +226,108 @@ class Timer:
         self.steps[name] = round(now - self.last, 1)
         self.last = now
         return self.steps[name]
+
+
+# ---- v6 path signals: only writes fix a project; reads are hints; listing commands do not count ----
+import shlex  # noqa: E402
+
+LISTING = {"du", "df", "ls", "find", "tree"}
+READ_TOOLS = {"read", "grep", "glob", "read_image", "view"}
+_SEGMENT = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
+
+
+def _resolve(token, cur, home):
+    tok = token.strip("'\"")
+    if not tok or tok.startswith("-") or tok.startswith("$") or "://" in tok:
+        return None
+    if tok.startswith("~"):
+        return os.path.normpath(home.rstrip("/") + tok[1:])
+    if tok.startswith("/"):
+        return os.path.normpath(tok)
+    if cur and ("/" in tok or "." in tok):
+        return os.path.normpath(os.path.join(cur, tok))
+    return None
+
+
+def bash_paths(command, cwd, home):
+    """(written paths, read paths, used git) of one bash command.
+
+    Segments are split on && || ; | and newlines; `cd X` changes the directory relative paths resolve against.
+    Writes: targets of > and >> (not /dev/null or &N), arguments of tee, files of sed -i, and the destination (last
+    argument) of mv and cp. Reads: path arguments of any other command, except listing commands (du, df, ls,
+    find, tree), whose arguments count neither as reads nor as writes (their redirect targets still are writes).
+    """
+    writes, reads, git = [], [], False
+    cur = cwd
+    for seg in _SEGMENT.split(command or ""):
+        seg = seg.strip()
+        if not seg:
+            continue
+        for m in re.finditer(r"(?<![-=<>&0-9])(?:\d?)>{1,2}(?![=>&])\s*([^\s;&|<>]+)", seg):
+            target = m.group(1)
+            if target != "/dev/null":
+                p = _resolve(target, cur, home)
+                if p:
+                    writes.append(p)
+        bare = re.sub(r"\d?>{1,2}\s*[^\s;&|<>]+", " ", seg)
+        try:
+            toks = shlex.split(bare, posix=True)
+        except ValueError:
+            toks = bare.split()
+        while toks and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+            toks = toks[1:]
+        if toks and toks[0] in ("sudo", "env", "nohup", "timeout"):
+            toks = toks[1:] if toks[0] != "timeout" else toks[2:]
+        if not toks:
+            continue
+        cmd, args = os.path.basename(toks[0]), toks[1:]
+        if cmd == "git":
+            git = True
+        if cmd == "cd":
+            p = _resolve(args[0], cur, home) if args else None
+            cur = p or cur
+            continue
+        if cmd in LISTING:
+            continue
+        paths = [p for p in (_resolve(a, cur, home) for a in args) if p]
+        if cmd == "tee":
+            writes += paths
+        elif cmd == "sed" and any(a == "-i" or a.startswith("-i") or a == "--in-place" for a in args):
+            nonopt = [a for a in args if not a.startswith("-")]
+            writes += [p for p in (_resolve(a, cur, home) for a in nonopt[1:]) if p]
+        elif cmd in ("mv", "cp"):
+            nonopt = [a for a in args if not a.startswith("-")]
+            if nonopt:
+                dest = _resolve(nonopt[-1], cur, home)
+                if dest:
+                    writes.append(dest)
+                reads += [p for p in (_resolve(a, cur, home) for a in nonopt[:-1]) if p]
+        else:
+            reads += paths
+    return writes, reads, git
+
+
+def path_signals(calls, cwd, home, folders):
+    """v6 project signals of one session from its tool calls.
+
+    Returns {fixed: projects written into, hints: projects only read, used_git, writes, reads} where a write is a
+    write-type tool's path or a bash write target (bash_paths) and a read is a read-type tool's path or a bash read.
+    """
+    writes, reads, git = [], [], False
+    for name, args in calls:
+        args = args or {}
+        paths = [args.get(k) for k in ("file_path", "path", "filePath", "notebook_path") if isinstance(args.get(k), str)]
+        paths = [_resolve(p, cwd, home) or p for p in paths]
+        if name in arbol_rules.WRITE_TOOLS:
+            writes += paths
+        elif name in READ_TOOLS:
+            reads += paths
+        elif name == "bash":
+            w, r, g = bash_paths(str(args.get("command") or ""), cwd, home)
+            writes += w
+            reads += r
+            git = git or g
+    fixed = sorted({project_of_path(p, home, folders)[0] for p in writes} - {None})
+    hints = sorted({project_of_path(p, home, folders)[0] for p in reads} - {None} - set(fixed))
+    return {"fixed": fixed, "hints": hints, "used_git": git,
+            "writes": sorted(set(writes))[:20], "reads": sorted(set(reads))[:20]}

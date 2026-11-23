@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Score the v4 and v5 trees against the owner's gold labels.
+"""Score the v4, v5 and v6 trees against the owner's gold labels.
 
 Reads ~/dsh-compare/arbol-gold-20261123.csv (or the path given): one row per v4 canonical card with destino_v4,
-destino_v5 (tree paths) and gold_dominio / gold_proyecto, which the owner fills. Only rows with a gold value are
+destino_v5, destino_v6 (tree paths; every destino_* column is scored) and gold_dominio / gold_proyecto, which the owner fills. Only rows with a gold value are
 scored. A destination's domain is its first path segment; its project is its second segment when that is a
-project slug of config/aliases.yaml, else "ninguno". Prints accuracy per tree and level, plus the rows where v4
-and v5 disagree with the gold.
+project slug of config/aliases.yaml, else "ninguno". Prints accuracy per tree and level, plus the rows where any
+tree disagrees with the gold.
 Usage: python3 tools/score_gold.py [CSV] [--aliases config/aliases.yaml]
 """
 import argparse
@@ -50,13 +50,15 @@ def main():
         if not scored:
             print("%s: sin etiquetas gold todavía (0 de %d filas)" % (level, len(rows)))
             continue
-        for tree in ("v4", "v5"):
+        trees = [k[len("destino_"):] for k in rows[0] if k.startswith("destino_")]
+        for tree in trees:
             hits = sum(1 for r in scored if split(r["destino_" + tree], projects)[idx] == r[col].strip())
             print("%s %s: %d/%d = %.1f %%" % (level, tree, hits, len(scored), 100 * hits / len(scored)))
         for r in scored:
-            got4, got5 = split(r["destino_v4"], projects)[idx], split(r["destino_v5"], projects)[idx]
-            if got4 != r[col].strip() or got5 != r[col].strip():
-                print("  %s gold=%s v4=%s v5=%s «%s»" % (r["card_id"][:16], r[col].strip(), got4, got5, r["primer_mensaje"][:60]))
+            got = {t: split(r["destino_" + t], projects)[idx] for t in trees}
+            if any(g != r[col].strip() for g in got.values()):
+                print("  %s gold=%s %s «%s»" % (r["card_id"][:16], r[col].strip(),
+                                               " ".join("%s=%s" % kv for kv in got.items()), r["primer_mensaje"][:60]))
     return 0
 
 

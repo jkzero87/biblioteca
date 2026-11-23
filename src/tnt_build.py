@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""v5: assemble the tree file that src/arbol_store.py stores (data/arbol/tree_v5.json).
+"""Assemble the tree file that src/arbol_store.py stores (v5: data/arbol/tree_v5.json; v6: --src data/arbol/v6 --out tree_v6.json).
 
 Nodes: the root ('raiz', rule), the 7 level-1 domains (human), and the final taxonomy's nodes (project nodes
-'rule', model-created nodes 'model'); 'pruebas-y-evaluaciones' is a leaf domain. Only nodes with at least one
+'rule', model-created and split nodes 'model'); 'pruebas-y-evaluaciones' is a leaf domain unless a v6 split divided it. Only nodes with at least one
 card below them are kept, since the store forbids empty nodes. Cards go to their assigned leaf
 (assign_source), duplicates follow data/arbol/dedup.json (merge_source), and summaries go to session_summary.
 Centroids use the raw card embeddings of card_embedding (data/arbol/embeddings.npz).
-Usage: tnt_build.py [--dir DIR] [--config DIR]
+taxonomy.json, assignments.json and dedup.json come from --src (default --dir); fichas and embeddings from --dir.
+Usage: tnt_build.py [--dir DIR] [--src DIR] [--out NAME] [--config DIR]
 """
 import argparse
 import json
@@ -28,12 +29,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=os.path.join(ROOT, "data", "arbol"))
     ap.add_argument("--config", default=os.path.join(ROOT, "config"))
+    ap.add_argument("--src", default=None)
+    ap.add_argument("--out", default="tree_v5.json")
     args = ap.parse_args()
+    src = args.src or args.dir
     skel = yaml.safe_load(open(os.path.join(args.config, "skeleton.yaml")))
     aliases = yaml.safe_load(open(os.path.join(args.config, "aliases.yaml")))
-    tax = json.load(open(os.path.join(args.dir, "taxonomy.json")))
-    assign = json.load(open(os.path.join(args.dir, "assignments.json")))["assignments"]
-    dedup = json.load(open(os.path.join(args.dir, "dedup.json")))
+    tax = json.load(open(os.path.join(src, "taxonomy.json")))
+    assign = json.load(open(os.path.join(src, "assignments.json")))["assignments"]
+    dedup = json.load(open(os.path.join(src, "dedup.json")))
     fichas = json.load(open(os.path.join(args.dir, "fichas.json")))["fichas"]
     emb = np.load(os.path.join(args.dir, "embeddings.npz"))
     vec = {str(c): emb["vectors"][i] for i, c in enumerate(emb["ids"])}
@@ -100,8 +104,8 @@ def main():
                         "model": rec.get("model"), "created_at": rec["created_at"]}
     out = {"model": str(emb["model"]), "revision": str(emb["revision"]),
            "embeddings": os.path.join(args.dir, "embeddings.npz"), "nodes": nodes,
-           "assign_source": {c: a["source"] for c, a in assign.items()}, "summaries": summaries}
-    json.dump(out, open(os.path.join(args.dir, "tree_v5.json"), "w"), ensure_ascii=False)
+           "assign_source": {c: a["source"].replace("+split+split", "+split") for c, a in assign.items()}, "summaries": summaries}
+    json.dump(out, open(os.path.join(args.dir, args.out), "w"), ensure_ascii=False)
     per_depth = {}
     for n in nodes:
         per_depth[n["depth"]] = per_depth.get(n["depth"], 0) + 1

@@ -112,3 +112,25 @@ References (as gathered by the owner):
 - Codex rollout summaries: OpenAI Codex keeps each session's rollout and a compact summary of it, so memory is built from summaries rather than raw transcripts.
 - Claude Code's per-project memory: memory scoped to a project (CLAUDE.md files), which motivates fixing the project from touched paths before choosing a topic.
 - LLM consolidation: periodic model-driven merging and rewriting of stored memories, the role the taxonomy rounds and the near-duplicate decisions play here.
+
+## v6: rules before the summary, write-based paths, split leaves (branch `feat/arbol-tnt`)
+
+v6 keeps the v5 summaries and taxonomy and changes how cards reach them (`src/tnt_v6.py`; outputs in `data/arbol/v6/`).
+
+1. **Test routing by rule, before the summary's `tipo`.** The first rule that applies decides, and `card_node.assign_source` records it:
+   - (a) `rule:veto`: the session wrote inside a project folder or ran git. It is never a test.
+   - (b) `rule:duplicate-group`: the card's duplicate group over first messages (the v4 rule) has at least `min_group_sessions` sessions; or `rule:probe`: the normalized first message equals a `probe_prompts` entry of `config/test_sessions.yaml`.
+   - (c) `rule:empty`: the session has no user messages; or `rule:short`: its user messages hold fewer than `min_content_words` content words (the v4 threshold).
+   - Only when no rule applies does the summary decide (`ficha:prueba` when its `tipo` is `prueba`).
+2. **Project signals from writes** (`tnt_lib.path_signals`, `tnt_lib.bash_paths`).
+   - A write fixes the project: a write-type tool's path, or a bash target of `>`, `>>`, `tee`, `sed -i`, or the destination of `mv`/`cp`, resolved against the session's working directory and its `cd` steps.
+   - A read only gives the 27B a hint in the classification prompt; it fixes nothing.
+   - Arguments of `du`, `df`, `ls`, `find` and `tree` count as neither.
+   - Only cards whose fixed projects differ from v5, and cards leaving the test domain, are classified again; the rest keep their v5 leaf.
+3. **Duplicates** are recomputed per leaf with the v5 rule; the 27B decisions of v5 are reused for the same pairs and only new near pairs are asked.
+4. **Big leaves are split locally.** Every leaf with more than 8 canonical cards gets one TnT round from its own summaries: the 27B proposes 2 to 4 subtopics (Spanish-style slugs, none equal to a slug already in the path or the taxonomy), then classifies each canonical card of the leaf into one of them; merged cards follow their canonical card. New leaves are checked again, down to 4 levels. A split where every card lands in one subtopic is undone.
+5. **The cheap classifier only routes levels 1 and 2** (`src/tnt_cheap.py`, `CheapClassifier.predict(card) -> (ruta_nivel2, confianza)`).
+   - One logistic regression over the summary embeddings predicts the level-2 route; level 1 is its first segment.
+   - The threshold is the lowest confidence at which level-2 accuracy over the accepted predictions reaches 90 % in 5-fold cross-validation, pooled over 5 fold seeds.
+   - Below the threshold a card enters the `pendiente_consolidacion` state.
+   - **The leaf is never chosen by the cheap classifier.** Below level 2, the leaf is decided by the consolidation with the 27B (phase 3), which also handles the pending cards.
