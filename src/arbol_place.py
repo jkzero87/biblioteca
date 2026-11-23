@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Topic tree v2: top-down placement of the cards (docs/design-arbol.md, decisions of 2026-11-23).
+"""Topic tree v3: top-down placement of the cards (docs/design-arbol.md).
 
-1. Level 1 is fixed (config/skeleton.yaml, name_source 'human'). Level 2 holds the projects of
-   config/aliases.yaml (name_source 'rule') plus one 'general' node per domain for cards that match none of its
-   projects. Nodes without cards are not created.
-2. A card descends by content: at each level it takes the child whose description embedding has the highest
-   cosine with the card. The project its working folder maps to (cwd -> aliases.folders) adds
-   placement.folder_prior to that project's domain and to that project; it never decides alone.
-3. Duplicates: inside the node a card lands in, cards whose pairwise cosines are all above
-   placement.duplicate_cosine (complete linkage) are merged into the earliest card of the group; the others go to card_merge. No card is deleted.
-4. Ward clustering is used only to split a leaf holding more than placement.max_leaf_cards canonical cards into
-   2..max_children topics (k by cosine silhouette, vectors centered on the leaf's mean), down to max_depth.
-   Split topics (levels 3-4) are named later by src/arbol_name.py.
+1. Test sessions first: a card whose session matches config/test_sessions.yaml (test folder, literal eval
+   prompt, or fewer than min_content_words content words across its user messages) goes to the
+   'pruebas-y-evaluaciones' domain before any cosine is computed.
+2. Level 1 is fixed (config/skeleton.yaml, name_source 'human'). Level 2 holds the projects of
+   config/aliases.yaml (name_source 'rule') plus a 'general' node per domain. Nodes without cards are not created.
+3. Every other card descends by content: at each level it takes the child whose description embedding has the
+   highest cosine with the card. The project its working folder maps to adds placement.folder_prior to that
+   project and its domain only when the card's cosine with that project is already >= folder_prior_min_cosine
+   ('auto': calibrated here, see calibrate_prior).
+4. Duplicates inside a node merge only when every pair of the group (complete linkage) has cosine >=
+   duplicate_cosine, identical entity sets and content-word Jaccard >= duplicate_jaccard (src/arbol_rules.py),
+   compared on the cards' first user messages. Merged cards go to card_merge; nothing is deleted.
+5. Ward only splits a leaf holding more than max_leaf_cards canonical cards (2..max_children topics, cosine
+   silhouette, vectors centered on the leaf's mean), down to max_depth.
 
-Reads data/arbol/embeddings.npz, the cards' cwd and start from library.db (read-only) and the two YAML files;
-writes data/arbol/tree_v2_unnamed.json and prints placement statistics.
-Usage: arbol_place.py [--db PATH] [--dir DIR] [--config DIR]
+Reads data/arbol/embeddings.npz, cards (cwd, start, first_message, files, source) from library.db (read-only),
+the session logs (user messages, for the short-session rule) and the YAML files. Writes
+data/arbol/tree_v2_unnamed.json (with stats, duplicate diagnostics and test routing) and prints the stats.
+Usage: arbol_place.py [--db PATH] [--dir DIR] [--config DIR] [--out FILE]
 """
 import argparse
 import json
@@ -27,6 +31,10 @@ import numpy as np
 import yaml
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.metrics import silhouette_score
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import arbol_rules  # noqa: E402
+from extract import HARNESS_PREFIXES  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -56,31 +64,72 @@ def split_labels(vectors, max_children):
     return best
 
 
-def merge_duplicates(cards, vec, start, threshold):
-    """Groups of duplicate cards: complete linkage, so every pair inside a group has cosine > threshold (single
-    linkage would chain near neighbours into one group). Returns (canonicals, merges); the canonical card of a
-    group is its earliest card."""
-    groups = [[c] for c in cards]
-    if len(cards) > 1:
-        x = np.array([vec[c] for c in cards])
-        labels = AgglomerativeClustering(n_clusters=None, metric="cosine", linkage="complete",
-                                         distance_threshold=1.0 - threshold).fit_predict(x)
-        by = {}
-        for c, label in zip(cards, labels):
-            by.setdefault(int(label), []).append(c)
-        groups = list(by.values())
+def complete_groups(cards, ok):
+    """Complete-linkage groups in which every pair satisfies ok(a, b)."""
+    if len(cards) < 2:
+        return [list(cards)]
+    allowed = np.zeros((len(cards), len(cards)), dtype=bool)
+    for i, a in enumerate(cards):
+        for j in range(i + 1, len(cards)):
+            allowed[i, j] = allowed[j, i] = ok(a, cards[j])
+    dist = np.where(allowed, 0.0, 1.0)
+    np.fill_diagonal(dist, 0.0)
+    labels = AgglomerativeClustering(n_clusters=None, metric="precomputed", linkage="complete",
+                                     distance_threshold=0.5).fit_predict(dist)
+    by = {}
+    for i, label in enumerate(labels):
+        by.setdefault(int(label), []).append(i)
+    out = []
+    for members in by.values():
+        if not all(allowed[a, b] for a in members for b in members if a != b):
+            raise AssertionError("complete linkage produced a group with a disallowed pair")
+        out.append([cards[i] for i in members])
+    return out
+
+
+def merge_duplicates(cards, vec, start, text, cos_min, jaccard_min, conditions="abc"):
+    """Duplicate groups in one node under the chosen conditions ('abc' is the rule; subsets are diagnostics).
+
+    Returns (canonicals, merges); the canonical card of a group is its earliest card.
+    """
+    def ok(a, b):
+        failed = arbol_rules.duplicate_verdict(float(vec[a] @ vec[b]), text[a], text[b], cos_min, jaccard_min) or []
+        return not any(c in conditions for c in failed)
     canonicals, merges = [], []
-    for members in groups:
+    for members in complete_groups(sorted(cards), ok):
         members.sort(key=lambda c: ((start.get(c) or "9999"), c))
-        canon = members[0]
-        # complete linkage with distance_threshold merges clusters whose max distance is below the threshold;
-        # re-check every pair against the strict > rule and leave out a member that fails it
-        keep = [m for m in members[1:] if all(float(vec[m] @ vec[o]) > threshold for o in members if o != m)]
-        canonicals.append(canon)
-        canonicals += [m for m in members[1:] if m not in keep]
-        for m in keep:
-            merges.append({"card": m, "canonical": canon, "cosine": round(float(vec[m] @ vec[canon]), 4)})
+        canonicals.append(members[0])
+        for m in members[1:]:
+            merges.append({"card": m, "canonical": members[0], "cosine": round(float(vec[m] @ vec[members[0]]), 4)})
     return sorted(canonicals), merges
+
+
+def calibrate_prior(cards, fp, proj_cos, files, home, folders_of):
+    """Threshold on content cosine with the folder's project above which the folder prior may apply.
+
+    Labels are mechanical: a card with a folder project is a positive when its touched files include a path
+    under one of that project's folders (it worked in the project), a negative otherwise (it was only started
+    there). The threshold maximizes Youden's J = TPR - FPR over the observed cosines; ties take the higher value.
+    """
+    rows = []
+    for c in cards:
+        p = fp.get(c)
+        if not p:
+            continue
+        roots = [home + f for f in folders_of[p]]
+        positive = any(any(path == r or path.startswith(r + "/") for r in roots) for path in files.get(c, []))
+        rows.append((proj_cos[c], positive))
+    pos = sum(1 for _, y in rows if y)
+    neg = len(rows) - pos
+    best = (-2.0, 1.0, 0, 0)
+    for thr in sorted({round(x, 4) for x, _ in rows}):
+        tp = sum(1 for x, y in rows if y and x >= thr)
+        fpos = sum(1 for x, y in rows if not y and x >= thr)
+        j = (tp / pos if pos else 0) - (fpos / neg if neg else 0)
+        if j > best[0] + 1e-12 or (abs(j - best[0]) <= 1e-12 and thr > best[1]):
+            best = (j, thr, tp, fpos)
+    return {"threshold": best[1], "youden_j": round(best[0], 4), "positives": pos, "negatives": neg,
+            "tp_at_threshold": best[2], "fp_at_threshold": best[3]}
 
 
 def main():
@@ -88,21 +137,22 @@ def main():
     ap.add_argument("--db", default=os.path.join(ROOT, "data", "library.db"))
     ap.add_argument("--dir", default=os.path.join(ROOT, "data", "arbol"))
     ap.add_argument("--config", default=os.path.join(ROOT, "config"))
-    ap.add_argument("--duplicate-cosine", type=float, help="override placement.duplicate_cosine (analysis only)")
     ap.add_argument("--out", help="output file (default DIR/tree_v2_unnamed.json)")
     args = ap.parse_args()
     skel = yaml.safe_load(open(os.path.join(args.config, "skeleton.yaml")))
     aliases = yaml.safe_load(open(os.path.join(args.config, "aliases.yaml")))
+    tests = yaml.safe_load(open(os.path.join(args.config, "test_sessions.yaml")))
     cfg = dict(skel["placement"])
-    if args.duplicate_cosine is not None:
-        cfg["duplicate_cosine"] = args.duplicate_cosine
     emb = np.load(os.path.join(args.dir, "embeddings.npz"))
     ids = [str(x) for x in emb["ids"]]
     vec = {c: emb["vectors"][i] for i, c in enumerate(ids)}
     con = sqlite3.connect("file:%s?mode=ro" % args.db, uri=True)
-    cwd = dict(con.execute("SELECT id, cwd FROM cards").fetchall())
-    start = dict(con.execute("SELECT id, start FROM cards").fetchall())
+    rows = {r[0]: r[1:] for r in con.execute("SELECT id, cwd, start, first_message, files, source FROM cards")}
     con.close()
+    cwd = {c: rows[c][0] for c in ids}
+    start = {c: rows[c][1] for c in ids}
+    first = {c: rows[c][2] or "" for c in ids}
+    files = {c: json.loads(rows[c][3] or "[]") for c in ids}
     from sentence_transformers import SentenceTransformer
     model = SentenceTransformer(str(emb["model"]), device="cpu")
 
@@ -112,31 +162,56 @@ def main():
     home = aliases["home"].rstrip("/") + "/"
     folders = aliases.get("folders") or {}
     projects = aliases["projects"]
+    folders_of = {p: [f for f, q in folders.items() if q == p and f] for p in projects}
 
-    def folder_project(cid):
-        path = cwd.get(cid) or ""
+    def folder_project(c):
+        path = cwd.get(c) or ""
         if path.rstrip("/") == home.rstrip("/"):
             return folders.get("")
         if not path.startswith(home):
             return None
         return folders.get(path[len(home):].split("/")[0])
 
+    # 1. test routing, before any cosine
+    patterns = arbol_rules.eval_prompt_patterns(tests.get("eval_prompts") or [])
+    test_of, short_words = {}, {}
+    for c in ids:
+        src = rows[c][4]
+        texts = arbol_rules.session_user_texts(src, HARNESS_PREFIXES) if src and os.path.exists(src) else []
+        short_words[c] = sum(len(arbol_rules.content_words(t)) for t in texts)
+        reason = arbol_rules.test_reason(cwd[c], texts, tests.get("folders") or [], patterns, int(tests["min_content_words"]))
+        if reason:
+            test_of[c] = reason
+
     domains = skel["domains"]
     dom_vec = {d["slug"]: embed(node_text(d["title"], d["description"], d.get("keywords", []))) for d in domains}
     proj_vec = {p: embed(node_text(v["title"], v["description"])) for p, v in projects.items()}
+    fp = {c: folder_project(c) for c in ids}
+    proj_cos = {c: float(vec[c] @ proj_vec[fp[c]]) for c in ids if fp[c]}
+    calib = calibrate_prior([c for c in ids if c not in test_of], fp, proj_cos, files, home, folders_of)
+    setting = cfg.get("folder_prior_min_cosine", "auto")
+    tau = calib["threshold"] if setting == "auto" else float(setting)
     prior = float(cfg["folder_prior"])
-    stats = {"cards": len(ids), "prior_changed_domain": 0, "prior_changed_project": 0, "folder_project": 0}
-    placed = {}  # card -> (domain, project or None)
+    stats = {"cards": len(ids), "test_routed": len(test_of),
+             "test_reasons": {r: sum(1 for v in test_of.values() if v == r) for r in ("folder", "eval-prompt", "short")},
+             "folder_project": sum(1 for c in ids if fp[c] and c not in test_of),
+             "prior_applied": 0, "prior_changed_domain": 0, "prior_changed_project": 0, "prior_threshold": tau,
+             "prior_calibration": calib}
+    placed = {}
     for c in ids:
-        fp = folder_project(c)
-        stats["folder_project"] += fp is not None
-        fdom = projects[fp]["domain"] if fp else None
-        raw = {d: float(vec[c] @ v) for d, v in dom_vec.items()}
+        if c in test_of:
+            placed[c] = (tests["domain"], None)
+            continue
+        p = fp[c]
+        use_prior = bool(p) and proj_cos[c] >= tau
+        stats["prior_applied"] += use_prior
+        fdom = projects[p]["domain"] if use_prior else None
+        raw = {d: float(vec[c] @ v) for d, v in dom_vec.items() if d != tests["domain"]}
         dom = max(raw, key=lambda d: raw[d] + (prior if d == fdom else 0.0))
         stats["prior_changed_domain"] += dom != max(raw, key=raw.get)
-        cands = {p: float(vec[c] @ proj_vec[p]) for p, v in projects.items() if v["domain"] == dom}
+        cands = {q: float(vec[c] @ proj_vec[q]) for q, v in projects.items() if v["domain"] == dom}
         cands[None] = raw[dom]
-        proj = max(cands, key=lambda p: cands[p] + (prior if p is not None and p == fp else 0.0))
+        proj = max(cands, key=lambda q: cands[q] + (prior if use_prior and q == p else 0.0))
         stats["prior_changed_project"] += proj != max(cands, key=cands.get)
         placed[c] = (dom, proj)
 
@@ -151,8 +226,10 @@ def main():
             nodes[parent]["children"].append(n["id"])
         return n
 
-    root = add(None, 0, "biblioteca", "Biblioteca", "Raíz: todos los temas.", "rule")
+    # The root slug never appears in paths; it must not repeat any descendant's slug (no project is called raiz).
+    root = add(None, 0, "raiz", "Raíz", "Raíz: todos los temas.", "rule")
     max_leaf, max_children, max_depth = int(cfg["max_leaf_cards"]), int(cfg["max_children"]), int(cfg["max_depth"])
+    cos_min, jac_min = float(cfg["duplicate_cosine"]), float(cfg["duplicate_jaccard"])
 
     def fill(node, canonicals):
         if len(canonicals) <= max_leaf or node["depth"] >= max_depth:
@@ -166,7 +243,7 @@ def main():
         for _, members in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[1][0])):
             fill(add(node["id"], node["depth"] + 1, None, None, None, "pending"), members)
 
-    all_merges = []
+    all_merges, variants, rejected = [], {"a": 0, "ab": 0, "ac": 0, "abc": 0}, []
     for d in domains:
         dom_cards = [c for c in ids if placed[c][0] == d["slug"]]
         if not dom_cards:
@@ -181,13 +258,22 @@ def main():
                          "Sesiones de %s que no son de ninguno de sus proyectos." % d["title"].lower(), "rule")
             else:
                 pv = projects[proj]
-                keys = [f for f, p in folders.items() if p == proj and f]
-                pn = add(dn["id"], 2, proj, pv["title"], pv["description"], "rule", keys)
-            canonicals, merges = merge_duplicates(sorted(groups[proj]), vec, start, float(cfg["duplicate_cosine"]))
+                pn = add(dn["id"], 2, proj, pv["title"], pv["description"], "rule", folders_of[proj])
+            members = sorted(groups[proj])
+            for cond in variants:  # diagnostics: merges each condition subset would make in this node
+                variants[cond] += len(merge_duplicates(members, vec, start, first, cos_min, jac_min, cond)[1])
+            for i, a in enumerate(members):  # pairs that pass (a) but fail the rule
+                for b in members[i + 1:]:
+                    cos = float(vec[a] @ vec[b])
+                    failed = arbol_rules.duplicate_verdict(cos, first[a], first[b], cos_min, jac_min)
+                    if cos >= cos_min and failed:
+                        rejected.append({"a": a, "b": b, "cos": round(cos, 4), "failed": failed,
+                                         "node": "%s/%s" % (d["slug"], pn["slug"])})
+            canonicals, merges = merge_duplicates(members, vec, start, first, cos_min, jac_min)
             all_merges += merges
             fill(pn, canonicals)
     leaf_of = {c: n["id"] for n in nodes for c in n["cards"]}
-    for m in all_merges:  # a merged card lives with its canonical, in the leaf the canonical ended in
+    for m in all_merges:
         nodes[leaf_of[m["canonical"]]]["merges"].append(m)
 
     def subtree(n):
@@ -201,15 +287,18 @@ def main():
         n["centroid"] = unit(np.mean([vec[c] for c in cards], axis=0)).tolist()
     stats.update({"nodes": len(nodes), "merged_cards": len(all_merges),
                   "merge_groups": len({m["canonical"] for m in all_merges}),
+                  "merged_by_conditions": variants,
+                  "rejected_pairs": len(rejected),
+                  "rejected_by": {k: sum(1 for r in rejected if "".join(r["failed"]) == k) for k in ("b", "c", "bc")},
                   "per_depth": {str(k): sum(1 for n in nodes if n["depth"] == k) for k in range(max_depth + 1)},
                   "leaves": sum(1 for n in nodes if not n["children"]),
                   "max_leaf_cards": max(len(n["cards"]) for n in nodes if not n["children"]),
                   "to_name": sum(1 for n in nodes if n["name_source"] == "pending")})
     out = {"model": str(emb["model"]), "revision": str(emb["revision"]),
            "embeddings": os.path.join(args.dir, "embeddings.npz"), "config": {"placement": cfg}, "stats": stats,
-           "nodes": nodes}
+           "test_routing": test_of, "short_words": short_words, "rejected_pairs": rejected, "nodes": nodes}
     json.dump(out, open(args.out or os.path.join(args.dir, "tree_v2_unnamed.json"), "w"), ensure_ascii=False)
-    print(json.dumps(stats))
+    print(json.dumps(stats, ensure_ascii=False))
     return 0
 
 

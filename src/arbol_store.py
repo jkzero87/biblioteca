@@ -93,7 +93,8 @@ def embedding_model_problems(con, model=MODEL, revision=None):
 def integrity(con, expected_cards=None):
     """Problems with the stored tree, as strings; empty when it is sound.
 
-    One root at depth 0; every parent exists, depth = parent depth + 1, no cycle; every card is in exactly one
+    One root at depth 0; every parent exists, depth = parent depth + 1, no cycle; no slug repeats an ancestor's
+    slug; every card is in exactly one
     node, either through card_node or merged (card_merge) into a canonical card that is in card_node in the same
     node, never both; cards sit only on nodes without children; no node has an empty subtree.
     """
@@ -114,6 +115,16 @@ def integrity(con, expected_cards=None):
         children.setdefault(p, []).append(i)
         if d != nodes[p][1] + 1:
             problems.append("node %d depth %d under parent depth %d" % (i, d, nodes[p][1]))
+    slugs = dict(con.execute("SELECT id, slug FROM nodes").fetchall())
+    for i in nodes:  # a slug never repeats an ancestor's slug
+        cur = nodes[i][0]
+        hops = 0
+        while cur is not None and cur in nodes and hops <= len(nodes):
+            if slugs[cur] == slugs[i]:
+                problems.append("node %d slug %r repeats ancestor %d" % (i, slugs[i], cur))
+                break
+            cur = nodes[cur][0]
+            hops += 1
     for i in nodes:
         seen, cur = set(), i
         while cur is not None and cur in nodes:
@@ -166,7 +177,8 @@ def integrity(con, expected_cards=None):
 def store(con, tree_path, replace):
     """Write the built tree (tree_v2.json) in one transaction; node ids are the tree's ids."""
     import numpy as np
-    tree = json.load(open(tree_path))
+    with open(tree_path) as fh:
+        tree = json.load(fh)
     model, revision = tree["model"], tree["revision"]
     if con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] and not replace:
         raise SystemExit("nodes is not empty; pass --replace to overwrite the tree")

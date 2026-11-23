@@ -1,6 +1,6 @@
 # Design: the topic tree (árbol)
 
-Status: approved by the owner on 2026-11-23. Phase 1 (initial tree) is implemented on branch `feat/arbol`, as revised by the owner's decisions of the same day (v2, below). Phases 2-4 are not implemented.
+Status: approved by the owner on 2026-11-23. Phase 1 (initial tree) is implemented on branch `feat/arbol`, as revised by the owner's decisions of the same day (v2 and v3, below). Phases 2-4 are not implemented.
 
 ## Why
 
@@ -36,18 +36,29 @@ The library's cards are found only by exact words (two-level FTS5). The model do
    - Vectors are L2-normalized; similarity is cosine. Queries (phase 4) use `"query: "`.
    - `first_message` is the first non-empty user message. A session with no user message has an empty one.
    - The tooling runs from its own `.venv` (`requirements.txt`, exact versions, torch CPU build).
-2. **Top-down placement** (`src/arbol_place.py`):
+2. **Test sessions first** (v3, `config/test_sessions.yaml`). Before any cosine is computed, a card goes to `pruebas-y-evaluaciones` when its session matches one of these rules:
+   - its working folder is a listed test folder, or a folder under one;
+   - one of its user messages matches a literal eval prompt (from `~/data-engineer-prep/llm/chimi/eval/tasks.py`; `{sandbox}` matches any path);
+   - its user messages hold fewer than 5 content words in total.
+3. **Top-down placement** (`src/arbol_place.py`):
    - Level 1 is the owner's skeleton: seven domains with descriptions and keywords.
    - Level 2 holds the projects of `config/aliases.yaml` (working folder → project → domain), plus one `general` node per domain for cards that match none of its projects.
-   - At each level a card takes the child whose description embedding has the highest cosine with it. The working folder adds `placement.folder_prior` to the domain and the project it maps to; it tips close calls but does not decide alone.
-   - Nodes without cards are not created.
-   - `human` nodes are exempt from the 2-to-8-children rule.
-3. **Duplicates.** Inside the node a card lands in, cards whose pairwise cosines all exceed `placement.duplicate_cosine` (0.92; complete linkage) are merged into the group's earliest card. The others go to `card_merge`; no session or card row is deleted.
-4. **Leaf splits.** Ward clustering is used only to split a leaf holding more than `placement.max_leaf_cards` (8) canonical cards into 2 to 8 topics. k is chosen by cosine silhouette, on vectors centered on the leaf's mean. Nothing goes deeper than level 4.
-5. **Names** (`src/arbol_name.py`). The 27B (:8092, `reasoning_effort: none`) names only levels 3 and 4, one node per request, top-down.
+   - At each level a card takes the child whose description embedding has the highest cosine with it.
+   - The folder prior (`folder_prior`, +0.02) breaks ties only. It is added to the folder's project and domain only when the card's content cosine with that project is already at or above `folder_prior_min_cosine`. With `auto`, that threshold is calibrated on every run: positives are cards with a folder project that touched files inside the project's folders, negatives are the rest, and the threshold maximizes Youden's J.
+   - Nodes without cards are not created. `human` nodes are exempt from the 2-to-8-children rule.
+4. **Duplicates** (v3). Two cards of the same node merge only when all three conditions hold, compared on their first user messages:
+   - (a) the e5 cosine is ≥ `duplicate_cosine` (0.92);
+   - (b) the entity sets are identical: proper names (a capitalized word that is not all capitals and does not start a sentence, plus acronyms in text not written all in capitals), numbers, paths, file names and identifiers (tokens with `_ - . /` or a digit, or camelCase), all lowercased and without accents;
+   - (c) the Jaccard index of content words (Spanish and English stop words removed) is ≥ `duplicate_jaccard` (0.60).
+   Groups use complete linkage: every pair of a group meets the three conditions. The group's earliest card is the canonical one, and the others go to `card_merge`; no session or card row is deleted.
+5. **Leaf splits.** Ward clustering is used only to split a leaf holding more than `placement.max_leaf_cards` (8) canonical cards into 2 to 8 topics. k is chosen by cosine silhouette, on vectors centered on the leaf's mean. Nothing goes deeper than level 4.
+6. **Names** (`src/arbol_name.py`). The 27B (:8092, `reasoning_effort: none`) names only levels 3 and 4, one node per request, top-down.
    - The prompt carries the parent's path and the titles of 3 to 5 of the node's cards.
-   - The slug must share a term with the node's cards. An invalid answer is retried up to twice; after that the node stays `pending` (`pendiente-<id>`) and is listed for the owner.
-6. **Report** (`src/arbol_report.py`). The tree, assignment quality, merged groups, the worst-fitting cards and pending items.
+   - The slug must differ from every ancestor's slug (v3) and must share a term with the node's cards.
+   - An invalid answer is retried up to twice; after that the node stays `pending` (`pendiente-<id>`) and is listed for the owner.
+7. **Report** (`src/arbol_report.py`):
+   - The tree, the merged groups and the rejected pairs with the condition that rejected them, the content of `pruebas-y-evaluaciones`, the prior calibration and the worst-fitting cards.
+   - Assignment quality is measured with leave-one-out centroids: each card's own leaf centroid is recomputed without it, and in the strict variant without its whole duplicate group.
 
 ## Phase 2 — export as folders (not implemented)
 

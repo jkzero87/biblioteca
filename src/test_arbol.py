@@ -145,6 +145,12 @@ class IntegrityTest(unittest.TestCase):
         self.assertIn("node 1 holds cards and has children", problems)
         self.assertIn("node 3 is empty", problems)
 
+    def test_slug_repeating_an_ancestor_is_reported(self):
+        add_node(self.con, 3, 2, 2, slug="n0")
+        self.con.execute("INSERT INTO cards VALUES ('c6', '')")
+        self.con.execute("UPDATE card_node SET node_id = 3 WHERE card_id = 'c3'")
+        self.assertIn("node 3 slug 'n0' repeats ancestor 0", arbol_store.integrity(self.con))
+
     def test_second_root_is_reported(self):
         add_node(self.con, 9, None, 0, slug="otra", source="rule")
         self.con.execute("INSERT INTO cards VALUES ('c5', '')")
@@ -211,7 +217,7 @@ class RebuildKeepsTreeTest(unittest.TestCase):
 
 
 class PlacementHelpersTest(unittest.TestCase):
-    def test_complete_linkage_does_not_chain_duplicates(self):
+    def test_complete_linkage_does_not_chain_duplicates(self):  # cosine-only diagnostic variant ('a')
         try:
             import numpy as np
             import arbol_place
@@ -224,7 +230,8 @@ class PlacementHelpersTest(unittest.TestCase):
         vec = {"a": a, "b": b, "c": c}
         start = {"a": "1", "b": "2", "c": "3"}
         self.assertLess(float(a @ c), 0.92)
-        canon, merges = arbol_place.merge_duplicates(["a", "b", "c"], vec, start, 0.92)
+        text = {"a": "x", "b": "x", "c": "x"}
+        canon, merges = arbol_place.merge_duplicates(["a", "b", "c"], vec, start, text, 0.92, 0.60, conditions="a")
         self.assertEqual(len(merges), 1)
         self.assertEqual(len(canon), 2)
         for m in merges:
@@ -235,8 +242,79 @@ class PlacementHelpersTest(unittest.TestCase):
         terms = arbol_name.terms("Benchmarks del modelo 9B en español | proyecto: es-reasoning-finetune")
         self.assertTrue(arbol_name.shares_term("benchmark-9b", terms))
         self.assertTrue(arbol_name.shares_term("espanol", terms))
+        self.assertTrue(arbol_name.shares_term("deepseek-harness", arbol_name.terms("proyecto: deepseek-harness")))
         self.assertFalse(arbol_name.shares_term("temas-varios", terms))
         self.assertEqual(arbol_name.slugify("Odín 3 / ADB"), "odin-3-adb")
+
+
+class EntityRuleTest(unittest.TestCase):
+    """The three-condition duplicate rule of src/arbol_rules.py."""
+
+    def setUp(self):
+        import arbol_rules
+        self.r = arbol_rules
+
+    def verdict(self, a, b, cos=0.97):
+        return self.r.duplicate_verdict(cos, a, b, 0.92, 0.60)
+
+    def test_venezuela_and_colombia_never_merge(self):
+        self.assertIn("b", self.verdict("¿Quién es el presidente de Venezuela?", "¿Quién es el presidente de Colombia?"))
+        # lowercase country names are not proper names, so the content-word Jaccard separates them
+        self.assertIn("c", self.verdict("quien es el presidente de venezuela?", "quien es el presidente de colombia?"))
+
+    def test_phase_1_and_phase_2_never_merge(self):
+        self.assertEqual(self.verdict("Work in ~/biblioteca. Execute fase 1 only.", "Work in ~/biblioteca. Execute fase 2 only."), ["b"])
+        self.assertEqual(self.r.entities("Phase 4 close-out, run 3"), {"4", "close-out", "3"})
+
+    def test_different_line_ranges_never_merge(self):
+        a = "Lee src/api.py líneas 1-40 y resume"
+        b = "Lee src/api.py líneas 41-80 y resume"
+        self.assertEqual(self.verdict(a, b), ["b"])
+        self.assertEqual(self.r.entities("sed -n 1,40p src/api.py") & {"1", "40"}, {"1", "40"})
+
+    def test_true_duplicates_merge(self):
+        self.assertIsNone(self.verdict("quien es el presidente de colombia?", "QUIEN ES EL PRESIDENTE DE COLOMBIA?"))
+        self.assertIsNone(self.verdict("Describe brevemente esta foto.", "Describe brevemente esta foto"))
+
+    def test_cosine_below_threshold_fails_a(self):
+        self.assertEqual(self.verdict("hola", "hola", cos=0.90), ["a"])
+
+    def test_entity_normalization(self):
+        self.assertEqual(self.r.entities("Usa la API de GitHub en Bogotá"), {"api", "github", "bogota"})
+        self.assertEqual(self.r.entities("¿Quién ganó? Lee extractCard() en README-LINUX.md"), {"extractcard", "readme-linux.md"})
+        self.assertEqual(self.r.entities("QUIEN ES EL PRESIDENTE DE COLOMBIA?"), set())
+
+    def test_jaccard_and_content_words(self):
+        self.assertEqual(self.r.content_words("¿Cuál es la banda de rock más grande?"), {"banda", "rock", "grande"})
+        self.assertEqual(self.r.jaccard(set(), set()), 1.0)
+        self.assertAlmostEqual(self.r.jaccard({"a", "b"}, {"b", "c"}), 1 / 3)
+
+    def test_test_session_rules(self):
+        pats = self.r.eval_prompt_patterns(["How many times is result_score defined in {sandbox}/research.py?"])
+        self.assertEqual(self.r.test_reason("/home/j/dsh-scratch/x", ["arregla el disco duro externo ahora mismo"],
+                                            ["/home/j/dsh-scratch"], pats, 5), "folder")
+        self.assertIsNone(self.r.test_reason("/home/j/dsh-scratchpad", ["arregla el disco duro externo ahora mismo"],
+                                             ["/home/j/dsh-scratch"], pats, 5))
+        self.assertEqual(self.r.test_reason("/x", ["How many times is result_score defined in /tmp/agente_eval_1/research.py?"],
+                                            [], pats, 5), "eval-prompt")
+        self.assertEqual(self.r.test_reason("/x", ["hola", "dime algo"], [], pats, 5), "short")
+        self.assertIsNone(self.r.test_reason("/x", ["revisa el uso de disco del portátil y resume"], [], pats, 5))
+
+
+class PrecomputedGroupingTest(unittest.TestCase):
+    def test_complete_groups_keep_every_pair_allowed(self):
+        try:
+            import arbol_place
+        except ImportError as exc:
+            self.skipTest("tree venv needed: %s" % exc)
+        ok_pairs = {("a", "b"), ("b", "c"), ("d", "e")}
+        groups = arbol_place.complete_groups(["a", "b", "c", "d", "e"], lambda x, y: (x, y) in ok_pairs or (y, x) in ok_pairs)
+        for g in groups:
+            for x in g:
+                for y in g:
+                    if x != y:
+                        self.assertTrue((x, y) in ok_pairs or (y, x) in ok_pairs)
+        self.assertIn(sorted(["d", "e"]), [sorted(g) for g in groups])
 
 
 @unittest.skipUnless(os.path.exists(TREE) and os.path.exists(REAL_DB), "needs data/arbol/tree_v2.json and library.db")

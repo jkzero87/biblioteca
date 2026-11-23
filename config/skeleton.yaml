@@ -2,10 +2,15 @@
 # Each domain's embedding text is "passage: <title>. <description>. Palabras clave: <keywords>".
 placement:
   # Added to the cosine of the domain and of the project that the card's working folder maps to
-  # (config/aliases.yaml). It tips close calls toward the folder; it cannot override a clear content match.
+  # (config/aliases.yaml), and ONLY when the card's content cosine with that project's node is already >=
+  # folder_prior_min_cosine. Below that, the card descends by content alone.
   folder_prior: 0.02
-  # Cards with cosine above this inside the same node are merged into one card (card_merge).
+  # Calibrated by src/arbol_place.py --calibrate on 2026-11-23 (see the v3 proposal); "auto" recalibrates.
+  folder_prior_min_cosine: auto
+  # Duplicates (card_merge) need all three: cosine >= duplicate_cosine, identical entity sets, and a Jaccard
+  # index >= duplicate_jaccard between content words (src/arbol_rules.py), complete linkage in the node.
   duplicate_cosine: 0.92
+  duplicate_jaccard: 0.60
   # A leaf with more cards than this is split with Ward into 2..max_children child topics.
   max_leaf_cards: 8
   max_children: 8

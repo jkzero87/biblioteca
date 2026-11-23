@@ -4,7 +4,8 @@
 Levels 0-2 are named by the owner (skeleton.yaml) or by rule (projects, general); only nodes the placement left
 with name_source 'pending' are named here, top-down, so each prompt carries its parent's named path. The prompt
 also lists the titles (first messages) of the node's 3 to 5 cards closest to its centroid.
-- Validation: the slug must share at least one term with the node's cards (their embedding text: first message,
+- Validation: the slug must differ from the slug of every ancestor, and it must share at least one term with the
+  node's cards (their embedding text: first message,
   project, file names). Terms are compared folded (no accents, lowercase); two terms match when equal, or when
   one starts with the other and the shorter has at least 5 characters (benchmark / benchmarks).
 - An invalid answer is retried up to 2 times. After that the node keeps name_source 'pending' with slug
@@ -114,6 +115,14 @@ def main():
     text = {c: str(t) for c, t in zip(ids, emb["texts"])}
     by_id = {n["id"]: n for n in nodes}
 
+    def ancestors(n):
+        out = set()
+        n = by_id.get(n["parent"])
+        while n is not None:
+            out.add(n["slug"])
+            n = by_id.get(n["parent"])
+        return out
+
     def path(n):
         out = []
         while n is not None:
@@ -148,12 +157,17 @@ def main():
             log["completion_tokens"] += usage.get("completion_tokens", 0)
             cand = parse(answer)
             proposals.append(cand["slug"] if cand else answer[:80])
-            if cand and shares_term(cand["slug"], card_terms):
+            if cand and cand["slug"] in ancestors(n):
+                problem = ("El slug «%s» repite el nombre de un tema superior de la ruta. Responde de nuevo el JSON con"
+                           " un slug distinto de %s que use al menos una palabra de los títulos."
+                           % (cand["slug"], ", ".join(sorted(ancestors(n)))))
+            elif cand and shares_term(cand["slug"], card_terms):
                 got = cand
                 break
-            messages += [{"role": "assistant", "content": answer},
-                         {"role": "user", "content": "El slug no comparte ninguna palabra con los títulos. "
-                          "Responde de nuevo el JSON con un slug que use al menos una palabra de los títulos."}]
+            else:
+                problem = ("El slug no comparte ninguna palabra con los títulos. Responde de nuevo el JSON con un slug"
+                           " que use al menos una palabra de los títulos.")
+            messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": problem}]
         if got:
             n.update(slug=got["slug"], title=got["title"], description=got["description"], name_source="model")
         else:
