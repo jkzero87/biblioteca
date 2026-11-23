@@ -87,3 +87,9 @@ Why: harness text appeared as [user] in outlines, and the two most common "user"
 ## 2026-11-08 — Encode at the boundary, incrementally
 The library refreshes itself: at server startup and before every library_search, logs whose size or mtime changed since last indexed are re-extracted; their cards and FTS rows are replaced; access fields are kept. A session is indexed only up to its last completed turn (turn/end after the last user message); an in-progress turn is left out, so the searching session never finds itself.
 Why: the db was only rebuilt by hand, so today's sessions were missing and the library returned two-week-old state. The hippocampus encodes episodes immediately while slow consolidation happens offline (McClelland, McNaughton & O'Reilly 1995, complementary learning systems); event boundaries trigger encoding of the preceding event (Ben-Yakov & Henson 2018).
+
+## 2026-11-23 — Topic tree, phase 1 (embeddings now)
+The owner approved a topic tree over the cards (docs/design-arbol.md). This supersedes "SQLite FTS5 before embeddings" for organization; search stays FTS5.
+- Cards are embedded with intfloat/multilingual-e5-small (CPU). The model name and revision are stored on every node, so a model change is detectable.
+- Node titles and descriptions come from the 27B and are tagged `name_source = 'model'`, as "Mechanical first, model later" requires.
+
