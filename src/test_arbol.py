@@ -53,8 +53,10 @@ class MigrationTest(unittest.TestCase):
 
     def test_up_applies_both_and_two_downs_restore_the_schema(self):
         before = schema(self.con)
-        self.assertEqual(arbol_store.up(self.con), ["0001_arbol", "0002_arbol_v2"])
+        self.assertEqual(arbol_store.up(self.con), ["0001_arbol", "0002_arbol_v2", "0003_arbol_v5"])
         self.assertTrue({"nodes", "card_node", "card_embedding", "card_merge", "card_group"} <= set(schema(self.con)))
+        self.assertEqual(arbol_store.down(self.con), "0003_arbol_v5")
+        self.assertNotIn("session_summary", schema(self.con))
         self.assertEqual(arbol_store.down(self.con), "0002_arbol_v2")
         self.assertNotIn("card_merge", schema(self.con))
         self.assertEqual(arbol_store.down(self.con), "0001_arbol")
@@ -70,7 +72,7 @@ class MigrationTest(unittest.TestCase):
     def test_0002_up_keeps_rows_and_down_maps_new_name_sources(self):
         arbol_store.up(self.con, until="0001_arbol")
         add_node(self.con, 0, None, 0, source="rule")
-        arbol_store.up(self.con)
+        arbol_store.up(self.con, until="0002_arbol_v2")
         add_node(self.con, 1, 0, 1, source="human")
         add_node(self.con, 2, 0, 1, source="pending")
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0], 3)
@@ -86,15 +88,15 @@ class MigrationTest(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             add_node(self.con, 2, 0, 1, slug="a")
         with self.assertRaises(sqlite3.IntegrityError):
-            self.con.execute("INSERT INTO card_merge VALUES ('c1', 'c1', 1, 0.99)")
+            self.con.execute("INSERT INTO card_merge (card_id, canonical_id, node_id, cosine) VALUES ('c1', 'c1', 1, 0.99)")
 
     def test_card_group_counts_repeats_and_lists_sessions(self):
         arbol_store.up(self.con)
         add_node(self.con, 0, None, 0, source="rule")
         add_node(self.con, 1, 0, 1)
-        self.con.execute("INSERT INTO card_node VALUES ('c1', 1)")
-        self.con.execute("INSERT INTO card_merge VALUES ('c2', 'c1', 1, 0.95)")
-        self.con.execute("INSERT INTO card_merge VALUES ('c3', 'c1', 1, 0.94)")
+        self.con.execute("INSERT INTO card_node (card_id, node_id) VALUES ('c1', 1)")
+        self.con.execute("INSERT INTO card_merge (card_id, canonical_id, node_id, cosine) VALUES ('c2', 'c1', 1, 0.95)")
+        self.con.execute("INSERT INTO card_merge (card_id, canonical_id, node_id, cosine) VALUES ('c3', 'c1', 1, 0.94)")
         repeats, sessions = self.con.execute("SELECT repeats, merged_sessions FROM card_group").fetchone()
         self.assertEqual(repeats, 3)
         self.assertEqual(sorted(json.loads(sessions)), ["c2", "c3"])
@@ -108,9 +110,9 @@ class IntegrityTest(unittest.TestCase):
         add_node(self.con, 0, None, 0, source="rule")
         add_node(self.con, 1, 0, 1)
         add_node(self.con, 2, 0, 1)
-        self.con.execute("INSERT INTO card_node VALUES ('c1', 1)")
-        self.con.execute("INSERT INTO card_merge VALUES ('c2', 'c1', 1, 0.95)")
-        self.con.execute("INSERT INTO card_node VALUES ('c3', 2)")
+        self.con.execute("INSERT INTO card_node (card_id, node_id) VALUES ('c1', 1)")
+        self.con.execute("INSERT INTO card_merge (card_id, canonical_id, node_id, cosine) VALUES ('c2', 'c1', 1, 0.95)")
+        self.con.execute("INSERT INTO card_node (card_id, node_id) VALUES ('c3', 2)")
 
     def tearDown(self):
         self.con.close()
@@ -129,7 +131,7 @@ class IntegrityTest(unittest.TestCase):
         self.assertIn("card c9 is in 0 nodes", arbol_store.integrity(self.con))
 
     def test_card_both_linked_and_merged_is_reported(self):
-        self.con.execute("INSERT INTO card_node VALUES ('c2', 1)")
+        self.con.execute("INSERT INTO card_node (card_id, node_id) VALUES ('c2', 1)")
         problems = arbol_store.integrity(self.con)
         self.assertIn("card c2 is both linked and merged", problems)
         self.assertIn("card c2 is in 2 nodes", problems)
@@ -154,7 +156,7 @@ class IntegrityTest(unittest.TestCase):
     def test_second_root_is_reported(self):
         add_node(self.con, 9, None, 0, slug="otra", source="rule")
         self.con.execute("INSERT INTO cards VALUES ('c5', '')")
-        self.con.execute("INSERT INTO card_node VALUES ('c5', 9)")
+        self.con.execute("INSERT INTO card_node (card_id, node_id) VALUES ('c5', 9)")
         self.assertIn("expected one root, found 2", arbol_store.integrity(self.con))
 
 
@@ -196,9 +198,9 @@ class RebuildKeepsTreeTest(unittest.TestCase):
             arbol_store.up(con)
             add_node(con, 0, None, 0, source="rule")
             add_node(con, 1, 0, 1, source="human")
-            con.execute("INSERT INTO card_node VALUES ('session-0', 1)")
-            con.execute("INSERT INTO card_merge VALUES ('session-1', 'session-0', 1, 0.97)")
-            con.execute("INSERT INTO card_node VALUES ('session-2', 1)")
+            con.execute("INSERT INTO card_node (card_id, node_id) VALUES ('session-0', 1)")
+            con.execute("INSERT INTO card_merge (card_id, canonical_id, node_id, cosine) VALUES ('session-1', 'session-0', 1, 0.97)")
+            con.execute("INSERT INTO card_node (card_id, node_id) VALUES ('session-2', 1)")
             for c in ("session-0", "session-1", "session-2"):
                 con.execute("INSERT INTO card_embedding VALUES (?, 'm', 'r', x'0102')", (c,))
             dump = lambda c: {t: c.execute("SELECT * FROM %s ORDER BY 1" % t).fetchall()  # noqa: E731
@@ -334,6 +336,74 @@ class PrecomputedGroupingTest(unittest.TestCase):
                     if x != y:
                         self.assertTrue((x, y) in ok_pairs or (y, x) in ok_pairs)
         self.assertIn(sorted(["d", "e"]), [sorted(g) for g in groups])
+
+
+class FichaSchemaTest(unittest.TestCase):
+    """The v5 per-session summary (src/tnt_lib.py)."""
+
+    def setUp(self):
+        import tnt_lib
+        self.t = tnt_lib
+        self.projects = ["biblioteca", "jira-rag"]
+        self.good = {"tema": "Fase 4 de la biblioteca", "proyecto": "biblioteca", "que_se_hizo": "Se midió el uso.",
+                     "entidades": ["~/biblioteca"], "tipo": "trabajo", "confianza": 0.8}
+
+    def test_valid_ficha_passes(self):
+        self.assertEqual(self.t.validate_ficha(self.good, self.projects), [])
+        schema = self.t.ficha_schema(self.projects)
+        self.assertEqual(schema["properties"]["proyecto"]["enum"], ["biblioteca", "jira-rag", "ninguno"])
+        self.assertFalse(schema["additionalProperties"])
+
+    def test_word_limits_enums_and_range_are_enforced(self):
+        bad = dict(self.good, tema=" ".join(["palabra"] * 13))
+        self.assertTrue(any("tema tiene 13 palabras" in p for p in self.t.validate_ficha(bad, self.projects)))
+        bad = dict(self.good, que_se_hizo=" ".join(["x"] * 41))
+        self.assertTrue(any("que_se_hizo" in p for p in self.t.validate_ficha(bad, self.projects)))
+        self.assertTrue(self.t.validate_ficha(dict(self.good, proyecto="otro"), self.projects))
+        self.assertTrue(self.t.validate_ficha(dict(self.good, tipo="charla"), self.projects))
+        self.assertTrue(self.t.validate_ficha(dict(self.good, confianza=1.5), self.projects))
+        self.assertTrue(self.t.validate_ficha(dict(self.good, confianza=True), self.projects))
+        self.assertTrue(self.t.validate_ficha({k: v for k, v in self.good.items() if k != "tipo"}, self.projects))
+        self.assertTrue(self.t.validate_ficha(dict(self.good, extra=1), self.projects))
+
+
+class TaxonomyConstraintTest(unittest.TestCase):
+    """Slug and fan-out constraints on a model-proposed taxonomy (tnt_lib.taxonomy_problems)."""
+
+    def setUp(self):
+        import tnt_lib
+        self.t = tnt_lib
+        self.fixed = {"ia-local", "portafolio", "ia-local/biblioteca"}
+
+    def node(self, path):
+        return {"path": path, "titulo": "t", "descripcion": "una línea"}
+
+    def test_valid_taxonomy(self):
+        nodes = [self.node(p) for p in ("ia-local/biblioteca", "ia-local/biblioteca/fases", "ia-local/biblioteca/medicion",
+                                        "portafolio/rag", "portafolio/rag/api", "portafolio/rag/datos")]
+        self.assertEqual(self.t.taxonomy_problems(nodes, self.fixed), [])
+
+    def test_slug_repeating_an_ancestor_is_rejected(self):
+        nodes = [self.node(p) for p in ("ia-local/biblioteca", "ia-local/biblioteca/biblioteca", "ia-local/biblioteca/x")]
+        self.assertTrue(any("repite el de un ancestro" in p for p in self.t.taxonomy_problems(nodes, self.fixed)))
+
+    def test_bad_slug_depth_parent_and_fanout_are_rejected(self):
+        probs = self.t.taxonomy_problems([self.node("ia-local/biblioteca"), self.node("ia-local/Búsqueda")], self.fixed)
+        self.assertTrue(any("slug en minúsculas" in p for p in probs))
+        probs = self.t.taxonomy_problems([self.node("ia-local/biblioteca"), self.node("ia-local/a/b/c/d")], self.fixed)
+        self.assertTrue(any("entre 2 y 4 niveles" in p for p in probs))
+        probs = self.t.taxonomy_problems([self.node("ia-local/biblioteca"), self.node("ia-local/nada/hijo")], self.fixed)
+        self.assertTrue(any("su padre ia-local/nada no existe" in p for p in probs))
+        probs = self.t.taxonomy_problems([self.node("ia-local/biblioteca"), self.node("portafolio/rag"),
+                                          self.node("portafolio/rag/solo")], self.fixed)
+        self.assertTrue(any("portafolio/rag: tiene 1 hijos" in p for p in probs))
+
+    def test_fixed_project_cannot_be_removed_but_may_have_one_child(self):
+        self.assertTrue(any("nodo fijo" in p for p in self.t.taxonomy_problems([self.node("portafolio/rag"),
+                                                                                self.node("portafolio/rag/a"),
+                                                                                self.node("portafolio/rag/b")], self.fixed)))
+        self.assertEqual(self.t.taxonomy_problems([self.node("ia-local/biblioteca"), self.node("ia-local/biblioteca/fases")],
+                                                  self.fixed), [])
 
 
 @unittest.skipUnless(os.path.exists(TREE) and os.path.exists(REAL_DB), "needs data/arbol/tree_v2.json and library.db")

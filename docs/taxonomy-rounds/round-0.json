@@ -1,0 +1,56 @@
+{
+ "round": 0,
+ "nodes": [
+  {
+   "path": "equipos-y-sistema/esp32-cam",
+   "titulo": "ESP32-CAM",
+   "descripcion": "El módulo de cámara ESP32-CAM y su firmware."
+  },
+  {
+   "path": "equipos-y-sistema/odin-3",
+   "titulo": "Odin 3",
+   "descripcion": "La consola Android AYN Odin 3, control por adb, emuladores y juegos."
+  },
+  {
+   "path": "ia-local/biblioteca",
+   "titulo": "Biblioteca de memoria",
+   "descripcion": "La biblioteca de memoria del agente, tarjetas de sesión, índice FTS, servidor MCP, pistas y árbol de temas."
+  },
+  {
+   "path": "ia-local/compactacion",
+   "titulo": "Compactación de contexto",
+   "descripcion": "El plugin dsh-compaction-select y la compactación del contexto del agente."
+  },
+  {
+   "path": "ia-local/deepseek-harness",
+   "titulo": "DeepSeek Harness y port Linux",
+   "descripcion": "La app de escritorio DeepSeek Harness (dsh), su port a Linux, sus plugins, presets y mediciones."
+  },
+  {
+   "path": "ia-local/modelo-local",
+   "titulo": "Modelo local y llama.cpp",
+   "descripcion": "El modelo Qwen local servido con llama.cpp, compilaciones, cuantizaciones y medición de velocidad."
+  },
+  {
+   "path": "portafolio/es-reasoning-finetune",
+   "titulo": "es-reasoning-finetune",
+   "descripcion": "Ajuste fino de razonamiento en español y benchmark del modelo 9B con scripts de evaluación en CPU."
+  },
+  {
+   "path": "portafolio/jira-rag",
+   "titulo": "jira-rag",
+   "descripcion": "Sistema RAG sobre tickets de Jira con FastAPI, pgvector, Docker, tests y CI."
+  },
+  {
+   "path": "portafolio/local-llm-lab",
+   "titulo": "local-llm-lab",
+   "descripcion": "Laboratorio de LLM local, presets y plugins para dsh, notas de medición."
+  },
+  {
+   "path": "portafolio/rust-lab",
+   "titulo": "rust-lab",
+   "descripcion": "Reescritura en Rust del proxy de imágenes imgproxy y aprendizaje de Rust."
+  }
+ ],
+ "note": "punto de partida: proyectos fijos de config/aliases.yaml"
+}

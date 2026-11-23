@@ -213,7 +213,7 @@ def insert_card(con, c, project, la, ac):
 
 # Tables owned by the topic tree (docs/design-arbol.md). A full rebuild must never drop them: they are copied,
 # schema and rows, from the previous db into the new one before it replaces the old file.
-TREE_TABLES = ("schema_migrations", "nodes", "card_node", "card_embedding", "card_merge")
+TREE_TABLES = ("schema_migrations", "nodes", "card_node", "card_embedding", "card_merge", "session_summary")
 # Views over the tree tables, recreated after the tables are copied.
 TREE_VIEWS = ("card_group",)
 

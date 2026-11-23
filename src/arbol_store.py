@@ -4,9 +4,9 @@
   arbol_store.py up    [--db PATH]   apply every pending migration in src/migrations, in order
   arbol_store.py down  [--db PATH]   revert the latest applied migration
   arbol_store.py store [--db PATH] [--tree FILE] [--replace]
-                                     write nodes, card_node, card_merge and card_embedding from the built tree
-                                     (data/arbol/tree_v2.json) in one transaction; refuses a non-empty tree
-                                     unless --replace
+                                     write nodes, card_node, card_merge and card_embedding (and, after 0003,
+                                     session_summary with assign_source / merge_source) from a built tree file
+                                     in one transaction; refuses a non-empty tree unless --replace
   arbol_store.py check [--db PATH]   integrity plus the embedding-model check; exit 1 on any problem
 
 Migrations run with foreign_keys OFF (0002 rebuilds nodes). Back up library.db before `up`.
@@ -20,7 +20,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MIGRATIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations")
-MIGRATIONS = ("0001_arbol", "0002_arbol_v2")
+MIGRATIONS = ("0001_arbol", "0002_arbol_v2", "0003_arbol_v5")
 MODEL = "intfloat/multilingual-e5-small"
 
 
@@ -186,8 +186,10 @@ def store(con, tree_path, replace):
     con.execute("PRAGMA foreign_keys = ON")
     con.execute("BEGIN")
     try:
-        for table in ("card_merge", "card_node", "card_embedding", "nodes"):
+        v5 = "session_summary" in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("card_merge", "card_node", "card_embedding", "nodes") + (("session_summary",) if v5 else ()):
             con.execute("DELETE FROM %s" % table)
+        assign_source = tree.get("assign_source", {})
         for n in sorted(tree["nodes"], key=lambda n: n["depth"]):
             con.execute(
                 "INSERT INTO nodes (id, parent_id, slug, title, description, aliases, key_identifiers, depth, created_at,"
@@ -197,9 +199,22 @@ def store(con, tree_path, replace):
                  json.dumps(n.get("key_identifiers", []), ensure_ascii=False), n["depth"], now, now, model, revision,
                  n["name_source"], np.asarray(n["centroid"], dtype="<f4").tobytes()))
             for card in n["cards"]:
-                con.execute("INSERT INTO card_node VALUES (?, ?)", (card, n["id"]))
+                if v5:
+                    con.execute("INSERT INTO card_node (card_id, node_id, assign_source) VALUES (?, ?, ?)",
+                                (card, n["id"], assign_source.get(card)))
+                else:
+                    con.execute("INSERT INTO card_node VALUES (?, ?)", (card, n["id"]))
             for m in n.get("merges", []):
-                con.execute("INSERT INTO card_merge VALUES (?, ?, ?, ?)", (m["card"], m["canonical"], n["id"], m["cosine"]))
+                if v5:
+                    con.execute("INSERT INTO card_merge (card_id, canonical_id, node_id, cosine, merge_source)"
+                                " VALUES (?, ?, ?, ?, ?)", (m["card"], m["canonical"], n["id"], m["cosine"], m.get("source")))
+                else:
+                    con.execute("INSERT INTO card_merge VALUES (?, ?, ?, ?)", (m["card"], m["canonical"], n["id"], m["cosine"]))
+        for card, s in (tree.get("summaries") or {}).items() if v5 else ():
+            con.execute("INSERT INTO session_summary VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (card, s["tema"], s["proyecto"], s["que_se_hizo"], json.dumps(s["entidades"], ensure_ascii=False),
+                         s["tipo"], float(s["confianza"]), json.dumps(s["signals"], ensure_ascii=False), s["source"],
+                         s.get("model"), s["created_at"]))
         emb = np.load(tree["embeddings"])
         for card, vec in zip(emb["ids"], emb["vectors"]):
             con.execute("INSERT INTO card_embedding VALUES (?,?,?,?)",

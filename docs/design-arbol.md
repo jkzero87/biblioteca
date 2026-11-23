@@ -82,3 +82,33 @@ A hook finds the best node for the user's message with a flattened search over a
 - Navigation reaches the correct leaf in at least 70 % of the checks.
 - Cue precision is at least 60 %.
 - `INDICE.md` is under 600 tokens.
+
+## v5: summaries-first (branch `feat/arbol-tnt`)
+
+The owner recalibrated the design on 2026-11-23 after reviewing how other systems organize agent memory. Instead of placing raw first messages by cosine, every session is first summarized by the model; the taxonomy is grown from the summaries, the summaries are classified into it, and a cheap classifier learns to reproduce that classification for insertion.
+
+1. **Summary per session** (`src/tnt_summarize.py`).
+   - The 27B (thinking off, strict JSON through `response_format` `{"type": "json_schema", "json_schema": {"name", "strict", "schema"}}`) writes `{tema (≤ 12 words), proyecto (an aliases project or "ninguno"), que_se_hizo (≤ 40 words), entidades [...], tipo: trabajo | consulta | prueba, confianza 0-1}`.
+   - Input: the session's user messages, cut to 1500 tokens in total with the served model's tokenizer. Mechanical signals computed first go with them: project paths touched, files written inside a project folder, git use, and the size of the session's duplicate group (the v4 rule).
+   - `tnt_lib.validate_ficha` checks every answer, and a failed check is retried up to twice.
+   - A session with no user messages gets `tipo = prueba`, `tema = "sesión vacía"` without a model call.
+   - Stored in `session_summary` (migration `0003_arbol_v5`) with the model and the date.
+2. **Taxonomy, TnT-LLM style** (`src/tnt_taxonomy.py`).
+   - Level 1 is the owner's skeleton. The starting taxonomy holds the aliases projects as fixed level-2 nodes.
+   - The non-test summaries, shuffled with a fixed seed, go to the 27B in batches of 25 together with the current taxonomy. The model returns the whole updated taxonomy: it can add, merge, rename or move nodes, each with a one-line description.
+   - `tnt_lib.taxonomy_problems` enforces the constraints: Spanish-style slugs; no slug equal to an ancestor's; 2-8 children for model-created parents; fixed nodes kept; at most 4 levels. An invalid proposal is retried twice and otherwise discarded for that batch.
+   - The loop stops when a whole round leaves the set of paths unchanged, or after 4 rounds. Every round is in `docs/taxonomy-rounds/`.
+3. **Classification** (`src/tnt_classify.py`). The 27B assigns every summary to a leaf; an `enum` restricts the answer to the allowed paths.
+   - When the session touched project paths, the project is fixed and the model only chooses inside it (`assign_source = paths+llm`, or `paths` when a single leaf remains).
+   - Test summaries go to `pruebas-y-evaluaciones` (`rule`). The rest choose among all leaves (`llm`).
+4. **Cheap classifier** (`src/tnt_cheap.py`). e5-small embeddings of `"passage: " + tema + que_se_hizo + entidades`, with one logistic regression per level and one for the leaf, trained on the 27B labels. Accuracy is measured with 5-fold cross-validation. Saved to `data/arbol/cheap_classifier.joblib` with the embedding model name and revision; phase 3 insertion uses it.
+5. **Duplicates** (`src/tnt_dedup.py`). The v4 rule becomes the candidate filter, now on the summaries.
+   - Pairs that pass the cosine but miss (b) by a single entity per side, or (c) with a Jaccard in [0.45, 0.60), are decided by the 27B: same topic or not.
+   - `card_merge.merge_source` records `rule` or `llm`.
+6. **Gold set**: `~/dsh-compare/arbol-gold-20261123.csv` (the v4 canonical cards, with gold columns left for the owner) and `tools/score_gold.py` to compare v4 with v5.
+
+References (as gathered by the owner):
+- TnT-LLM: Wan et al., "TnT-LLM: Text Mining at Scale with Large Language Models" (Microsoft, KDD 2024): an LLM generates a taxonomy by iterating over minibatches of summaries, then labels data that trains a lightweight classifier.
+- Codex rollout summaries: OpenAI Codex keeps each session's rollout and a compact summary of it, so memory is built from summaries rather than raw transcripts.
+- Claude Code's per-project memory: memory scoped to a project (CLAUDE.md files), which motivates fixing the project from touched paths before choosing a topic.
+- LLM consolidation: periodic model-driven merging and rewriting of stored memories, the role the taxonomy rounds and the near-duplicate decisions play here.
