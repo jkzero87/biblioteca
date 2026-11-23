@@ -1,38 +1,70 @@
 #!/usr/bin/env python3
-"""Tree phase 1, step 3: name every node with the 27B on :8092, one node per request, thinking off.
+"""Topic tree v2: name the split topics (levels 3 and 4) with the 27B on :8092, one node per request, thinking off.
 
-Bottom-up, so a parent sees its children's titles. A leaf's prompt lists its cards' first messages (and project);
-an internal node's prompt lists its children's titles and descriptions. The model answers JSON
-{"slug", "titulo", "descripcion"}: a short Spanish kebab-case slug, a title and a one-line description.
-- Forced project nodes keep the project directory name as slug; the model writes their title and description.
-- The slug is normalized mechanically (slugify); siblings never share one (a numeric suffix is added); the
-  root is named by rule ("biblioteca").
-- An invalid answer is retried once; a second failure stops the run with an error.
-Reads data/arbol/tree.json and cards from library.db (read-only); writes data/arbol/names.json and a timing line.
-Usage: arbol_name.py [--db PATH] [--dir DIR] [--url http://127.0.0.1:8092]
+Levels 0-2 are named by the owner (skeleton.yaml) or by rule (projects, general); only nodes the placement left
+with name_source 'pending' are named here, top-down, so each prompt carries its parent's named path. The prompt
+also lists the titles (first messages) of the node's 3 to 5 cards closest to its centroid.
+- Validation: the slug must share at least one term with the node's cards (their embedding text: first message,
+  project, file names). Terms are compared folded (no accents, lowercase); two terms match when equal, or when
+  one starts with the other and the shorter has at least 5 characters (benchmark / benchmarks).
+- An invalid answer is retried up to 2 times. After that the node keeps name_source 'pending' with slug
+  'pendiente-<id>' and the last proposal as its title and description, and is listed for the owner.
+- Siblings never share a slug (numeric suffix).
+Reads data/arbol/tree_v2_unnamed.json and embeddings.npz; writes data/arbol/tree_v2.json.
+Usage: arbol_name.py [--dir DIR] [--url http://127.0.0.1:8092]
 """
 import argparse
 import json
 import os
 import re
-import sqlite3
 import sys
 import time
+import unicodedata
 import urllib.request
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-MAX_CARDS_IN_PROMPT = 12
+import numpy as np
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RETRIES = 2
 SYSTEM = (
     "Nombras temas de una biblioteca de sesiones de trabajo de un agente de programación. "
     "Responde SOLO con un objeto JSON en una línea: "
     '{"slug": "...", "titulo": "...", "descripcion": "..."}. '
-    "slug: 1 a 3 palabras en español, minúsculas, sin tildes, separadas por guiones, máximo 30 caracteres. "
-    "titulo: máximo 6 palabras en español. "
-    "descripcion: UNA línea en español, máximo 150 caracteres, que diga de qué tratan las sesiones. "
-    "Usa solo lo que dicen los textos dados; no inventes nombres ni cifras."
+    "slug: 1 a 3 palabras en español, minúsculas, sin tildes, separadas por guiones, máximo 30 caracteres, "
+    "y al menos una de esas palabras debe aparecer en los títulos de las sesiones. "
+    "titulo: máximo 6 palabras. descripcion: UNA línea, máximo 150 caracteres. "
+    "Usa solo lo que dicen los títulos dados; no inventes nombres ni cifras."
 )
+
+
+def fold(text):
+    s = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in s if not unicodedata.combining(c)).lower()
+
+
+def terms(text):
+    return set(re.findall(r"[a-z0-9]+", fold(text)))
+
+
+def slugify(text):
+    s = re.sub(r"[^a-z0-9]+", "-", fold(text)).strip("-")
+    while len(s) > 30 and "-" in s:
+        s = s.rsplit("-", 1)[0]
+    return s[:30]
+
+
+def shares_term(slug, card_terms):
+    """Whether a slug part matches a card term (equal, or prefix with the shorter at least 5 chars)."""
+    for part in slug.split("-"):
+        if len(part) < 3:
+            continue
+        for t in card_terms:
+            if part == t:
+                return True
+            short, long_ = sorted((part, t), key=len)
+            if len(short) >= 5 and long_.startswith(short):
+                return True
+    return False
 
 
 def auth():
@@ -46,9 +78,8 @@ def auth():
     return {"Authorization": "Bearer %s" % key} if key else {}
 
 
-def ask(url, prompt):
-    body = {"messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-            "reasoning_effort": "none", "temperature": 0.2, "max_tokens": 220}
+def ask(url, messages):
+    body = {"messages": messages, "reasoning_effort": "none", "temperature": 0.2, "max_tokens": 220}
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"content-type": "application/json", **auth()})
     with urllib.request.urlopen(req, timeout=300) as resp:
@@ -56,20 +87,7 @@ def ask(url, prompt):
     return data["choices"][0]["message"].get("content") or "", data.get("usage", {})
 
 
-def slugify(text):
-    """Mechanical slug: accents removed, lowercase, runs of other characters to one hyphen, cut to 30 at a hyphen."""
-    import unicodedata
-    s = unicodedata.normalize("NFKD", text)
-    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
-    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
-    while len(s) > 30 and "-" in s:
-        s = s.rsplit("-", 1)[0]
-    return s[:30]
-
-
 def parse(text):
-    """The answer's JSON object, validated, with the slug normalized by slugify; None when it does not follow
-    the format."""
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         return None
@@ -80,71 +98,84 @@ def parse(text):
     slug = slugify(str(obj.get("slug", "")))
     title = " ".join(str(obj.get("titulo", "")).split())
     desc = " ".join(str(obj.get("descripcion", "")).split())
-    if not SLUG.match(slug) or len(slug) > 30 or not title or not desc:
-        return None
-    return {"slug": slug, "title": title, "description": desc[:200]}
+    return {"slug": slug, "title": title, "description": desc[:200]} if slug and title and desc else None
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default=os.path.join(ROOT, "data", "library.db"))
     ap.add_argument("--dir", default=os.path.join(ROOT, "data", "arbol"))
     ap.add_argument("--url", default="http://127.0.0.1:8092")
     args = ap.parse_args()
-    tree = json.load(open(os.path.join(args.dir, "tree.json")))
+    tree = json.load(open(os.path.join(args.dir, "tree_v2_unnamed.json")))
     nodes = tree["nodes"]
-    con = sqlite3.connect("file:%s?mode=ro" % args.db, uri=True)
-    first = {cid: " ".join((fm or "").split()) for cid, fm in con.execute("SELECT id, first_message FROM cards")}
-    con.close()
-    names = {}
-    order = sorted((n for n in nodes if n["parent"] is not None), key=lambda n: -n["depth"])
+    emb = np.load(tree["embeddings"])
+    ids = [str(x) for x in emb["ids"]]
+    vec = {c: emb["vectors"][i] for i, c in enumerate(ids)}
+    text = {c: str(t) for c, t in zip(ids, emb["texts"])}
+    by_id = {n["id"]: n for n in nodes}
+
+    def path(n):
+        out = []
+        while n is not None:
+            out.append(n["slug"])
+            n = by_id.get(n["parent"])
+        return "/".join(reversed(out[:-1]))
+
+    def subtree_cards(n):
+        out = list(n["cards"])
+        for ch in n["children"]:
+            out += subtree_cards(by_id[ch])
+        return out
+
     t0 = time.monotonic()
-    requests = retries = 0
-    tokens_in = tokens_out = 0
-    for n in order:
-        if n["children"]:
-            lines = ["- %s: %s" % (names[c]["title"], names[c]["description"]) for c in n["children"]]
-            prompt = "Este tema agrupa estos subtemas:\n" + "\n".join(lines)
-        else:
-            cards = n["cards"][:MAX_CARDS_IN_PROMPT]
-            lines = ["- %s" % first.get(c, "")[:180] for c in cards]
-            prompt = "Este tema agrupa %d sesiones. Primer mensaje del usuario en cada una%s:\n%s" % (
-                len(n["cards"]), " (se muestran %d)" % len(cards) if len(n["cards"]) > len(cards) else "", "\n".join(lines))
-        if n["project"]:
-            prompt = "Todas son del proyecto «%s».\n" % n["project"] + prompt
-        got = None
-        for attempt in range(2):
-            text, usage = ask(args.url, prompt)
-            requests += 1
-            tokens_in += usage.get("prompt_tokens", 0)
-            tokens_out += usage.get("completion_tokens", 0)
-            got = parse(text)
-            if got:
+    log = {"requests": 0, "retries": 0, "pending": [], "prompt_tokens": 0, "completion_tokens": 0}
+    for n in sorted((n for n in nodes if n["name_source"] == "pending"), key=lambda n: (n["depth"], n["id"])):
+        cards = subtree_cards(n)
+        centroid = np.asarray(n["centroid"])
+        ranked = sorted(cards, key=lambda c: -float(vec[c] @ centroid))
+        shown = ranked[:max(3, min(5, len(ranked)))]
+        card_terms = set().union(*(terms(text[c]) for c in cards))
+        prompt = ("Ruta del tema padre: %s\nTítulos de las sesiones de este tema (%d en total, se muestran %d):\n%s"
+                  % (path(by_id[n["parent"]]), len(cards), len(shown),
+                     "\n".join("- " + text[c].split(" | ")[0][:140] for c in shown)))
+        messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+        got, proposals = None, []
+        for attempt in range(1 + RETRIES):
+            answer, usage = ask(args.url, messages)
+            log["requests"] += 1
+            log["retries"] += attempt > 0
+            log["prompt_tokens"] += usage.get("prompt_tokens", 0)
+            log["completion_tokens"] += usage.get("completion_tokens", 0)
+            cand = parse(answer)
+            proposals.append(cand["slug"] if cand else answer[:80])
+            if cand and shares_term(cand["slug"], card_terms):
+                got = cand
                 break
-            retries += 1
-        if got is None:
-            print("node %d: invalid answer twice: %r" % (n["id"], text[:300]), file=sys.stderr)
-            return 1
-        if n["project"]:
-            got["slug"] = n["project"]
-        names[n["id"]] = got
-        print("named #%d depth %d %s" % (n["id"], n["depth"], got["slug"]), flush=True)
-    names[0] = {"slug": "biblioteca", "title": "Biblioteca", "description": "Raíz: todos los temas."}
-    for n in nodes:  # sibling slugs are unique
+            messages += [{"role": "assistant", "content": answer},
+                         {"role": "user", "content": "El slug no comparte ninguna palabra con los títulos. "
+                          "Responde de nuevo el JSON con un slug que use al menos una palabra de los títulos."}]
+        if got:
+            n.update(slug=got["slug"], title=got["title"], description=got["description"], name_source="model")
+        else:
+            last = cand or {"title": "Pendiente de nombre", "description": "El 27B no dio un nombre válido."}
+            n.update(slug="pendiente-%d" % n["id"], title=last["title"], description=last["description"],
+                     name_source="pending")
+            log["pending"].append({"id": n["id"], "path": path(by_id[n["parent"]]), "proposals": proposals})
+        n["naming_attempts"] = proposals
+        print("node #%d depth %d -> %s (%s)" % (n["id"], n["depth"], n["slug"], n["name_source"]), flush=True)
+    for n in nodes:
         seen = {}
-        for c in n["children"]:
-            s = names[c]["slug"]
-            if s in seen:
-                seen[s] += 1
-                names[c]["slug"] = "%s-%d" % (s, seen[s])
+        for ch in n["children"]:
+            c = by_id[ch]
+            if c["slug"] in seen:
+                seen[c["slug"]] += 1
+                c["slug"] = "%s-%d" % (c["slug"], seen[c["slug"]])
             else:
-                seen[s] = 1
-    elapsed = time.monotonic() - t0
-    out = {"names": {str(k): v for k, v in names.items()},
-           "timing": {"requests": requests, "retries": retries, "seconds": round(elapsed, 1),
-                      "prompt_tokens": tokens_in, "completion_tokens": tokens_out}}
-    json.dump(out, open(os.path.join(args.dir, "names.json"), "w"), ensure_ascii=False, indent=1)
-    print(json.dumps(out["timing"]))
+                seen[c["slug"]] = 1
+    log["seconds"] = round(time.monotonic() - t0, 1)
+    tree["naming"] = log
+    json.dump(tree, open(os.path.join(args.dir, "tree_v2.json"), "w"), ensure_ascii=False)
+    print(json.dumps({k: v for k, v in log.items() if k != "pending"} | {"pending": len(log["pending"])}))
     return 0
 
 

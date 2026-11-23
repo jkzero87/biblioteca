@@ -1,0 +1,76 @@
+# Working folder -> project (level 2 of the topic tree, name_source 'rule'). docs/design-arbol.md.
+# folders: first path component under the home directory (from `ls /home/jkzero`) -> project slug, or null for
+# "no project" (the card then descends by content alone). A folder absent from this list also means no project.
+home: /home/jkzero
+folders:
+  deepseek-harness: deepseek-harness
+  deepseek-harness-worktrees: deepseek-harness
+  dsh-cite-sources: deepseek-harness
+  dsh-free-search: deepseek-harness
+  dsh-output-cap: deepseek-harness
+  dsh-compare: deepseek-harness
+  dsh-config-backup: deepseek-harness
+  dsh-alpha2-trial: deepseek-harness
+  dsh-cue-trial: deepseek-harness
+  dsh-compaction-select: compactacion
+  biblioteca: biblioteca
+  biblioteca-arbol: biblioteca
+  llama.cpp: modelo-local
+  models: modelo-local
+  bench: modelo-local
+  jira-rag: jira-rag
+  jira-rag-local: jira-rag
+  es-reasoning-finetune: es-reasoning-finetune
+  es-eval: es-reasoning-finetune
+  local-llm-lab: local-llm-lab
+  rust-lab: rust-lab
+  Rust: rust-lab
+  odin3: odin-3
+  OdinBackup: odin-3
+  odin3-eden-backup-20261106: odin-3
+  odin3-nfsu2-backup-20261107: odin-3
+  odin3-nfsu2-build: odin-3
+  esp32cam: esp32-cam
+  dsh-scratch: null
+  "": null
+projects:
+  deepseek-harness:
+    domain: ia-local
+    title: DeepSeek Harness y port Linux
+    description: La app de escritorio DeepSeek Harness (dsh), su port a Linux, sus plugins, presets y mediciones.
+  compactacion:
+    domain: ia-local
+    title: Compactación de contexto
+    description: El plugin dsh-compaction-select y la compactación del contexto del agente.
+  biblioteca:
+    domain: ia-local
+    title: Biblioteca de memoria
+    description: La biblioteca de memoria del agente, tarjetas de sesión, índice FTS, servidor MCP, pistas y árbol de temas.
+  modelo-local:
+    domain: ia-local
+    title: Modelo local y llama.cpp
+    description: El modelo Qwen local servido con llama.cpp, compilaciones, cuantizaciones y medición de velocidad.
+  jira-rag:
+    domain: portafolio
+    title: jira-rag
+    description: Sistema RAG sobre tickets de Jira con FastAPI, pgvector, Docker, tests y CI.
+  es-reasoning-finetune:
+    domain: portafolio
+    title: es-reasoning-finetune
+    description: Ajuste fino de razonamiento en español y benchmark del modelo 9B con scripts de evaluación en CPU.
+  local-llm-lab:
+    domain: portafolio
+    title: local-llm-lab
+    description: Laboratorio de LLM local, presets y plugins para dsh, notas de medición.
+  rust-lab:
+    domain: portafolio
+    title: rust-lab
+    description: Reescritura en Rust del proxy de imágenes imgproxy y aprendizaje de Rust.
+  odin-3:
+    domain: equipos-y-sistema
+    title: Odin 3
+    description: La consola Android AYN Odin 3, control por adb, emuladores y juegos.
+  esp32-cam:
+    domain: equipos-y-sistema
+    title: ESP32-CAM
+    description: El módulo de cámara ESP32-CAM y su firmware.

@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Tests for migration 0001_arbol and the tree integrity checks (src/arbol_store.py).
+"""Tests for the topic tree: migrations 0001/0002, tree integrity (with merges), the embedding-model check,
+full index rebuilds keeping the tree, duplicate merging and slug validation.
 
-Run: python3 src/test_arbol.py   (the last test needs numpy and data/arbol/ from the phase 1 run; it is skipped
-without them). Every test works on a temporary database; data/library.db is only copied, never opened for writing.
+Run with the tree venv: .venv/bin/python src/test_arbol.py
+Every test uses a temporary database; ~/biblioteca/data/library.db is only copied, never opened for writing.
 """
+import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 import arbol_store  # noqa: E402
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(HERE)
 REAL_DB = os.path.join(os.path.expanduser("~"), "biblioteca", "data", "library.db")
-ARBOL_DIR = os.path.join(ROOT, "data", "arbol")
+TREE = os.path.join(ROOT, "data", "arbol", "tree_v2.json")
 
 
 def fresh_db(path, cards=("c1", "c2", "c3")):
@@ -27,15 +31,15 @@ def fresh_db(path, cards=("c1", "c2", "c3")):
     return con
 
 
-def tables(con):
-    return sorted(r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table','index')"
-                                            " AND name NOT LIKE 'sqlite_%'"))
+def schema(con):
+    return sorted(r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'"))
 
 
-def add_node(con, nid, parent, depth, slug=None):
+def add_node(con, nid, parent, depth, slug=None, source="model", model="m", revision="r"):
     con.execute("INSERT INTO nodes (id, parent_id, slug, title, description, depth, created_at, updated_at,"
                 " embedding_model, embedding_model_revision, name_source) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (nid, parent, slug or "n%d" % nid, "t", "d", depth, "x", "x", "m", "r", "model"))
+                (nid, parent, slug or "n%d" % nid, "t", "d", depth, "x", "x", model, revision, source))
 
 
 class MigrationTest(unittest.TestCase):
@@ -47,46 +51,53 @@ class MigrationTest(unittest.TestCase):
         self.con.close()
         shutil.rmtree(self.dir)
 
-    def test_up_then_down_restores_the_schema(self):
-        before = tables(self.con)
-        arbol_store.up(self.con)
-        self.assertTrue({"nodes", "card_node", "card_embedding", "schema_migrations"} <= set(tables(self.con)))
-        self.assertTrue(arbol_store.applied(self.con))
-        arbol_store.down(self.con)
-        self.assertEqual(sorted(set(tables(self.con)) - {"schema_migrations"}), before)
-        self.assertFalse(arbol_store.applied(self.con))
+    def test_up_applies_both_and_two_downs_restore_the_schema(self):
+        before = schema(self.con)
+        self.assertEqual(arbol_store.up(self.con), ["0001_arbol", "0002_arbol_v2"])
+        self.assertTrue({"nodes", "card_node", "card_embedding", "card_merge", "card_group"} <= set(schema(self.con)))
+        self.assertEqual(arbol_store.down(self.con), "0002_arbol_v2")
+        self.assertNotIn("card_merge", schema(self.con))
+        self.assertEqual(arbol_store.down(self.con), "0001_arbol")
+        self.assertEqual(schema(self.con), before)
+        self.assertIsNone(arbol_store.down(self.con))
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 3)
 
-    def test_up_twice_is_refused(self):
+    def test_up_with_nothing_pending_is_refused(self):
         arbol_store.up(self.con)
         with self.assertRaises(SystemExit):
             arbol_store.up(self.con)
 
-    def test_up_down_up_round_trip(self):
+    def test_0002_up_keeps_rows_and_down_maps_new_name_sources(self):
+        arbol_store.up(self.con, until="0001_arbol")
+        add_node(self.con, 0, None, 0, source="rule")
         arbol_store.up(self.con)
+        add_node(self.con, 1, 0, 1, source="human")
+        add_node(self.con, 2, 0, 1, source="pending")
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0], 3)
         arbol_store.down(self.con)
-        arbol_store.up(self.con)
-        self.assertTrue(arbol_store.applied(self.con))
+        self.assertEqual(dict(self.con.execute("SELECT id, name_source FROM nodes")), {0: "rule", 1: "rule", 2: "model"})
 
-    def test_root_must_have_depth_zero_and_no_parent(self):
+    def test_name_source_and_merge_constraints(self):
         arbol_store.up(self.con)
         with self.assertRaises(sqlite3.IntegrityError):
-            add_node(self.con, 1, None, 1)
-
-    def test_sibling_slugs_are_unique(self):
-        arbol_store.up(self.con)
-        add_node(self.con, 0, None, 0)
+            add_node(self.con, 0, None, 0, source="guess")
+        add_node(self.con, 0, None, 0, source="rule")
         add_node(self.con, 1, 0, 1, slug="a")
         with self.assertRaises(sqlite3.IntegrityError):
             add_node(self.con, 2, 0, 1, slug="a")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.con.execute("INSERT INTO card_merge VALUES ('c1', 'c1', 1, 0.99)")
 
-    def test_a_card_cannot_be_linked_twice(self):
+    def test_card_group_counts_repeats_and_lists_sessions(self):
         arbol_store.up(self.con)
-        add_node(self.con, 0, None, 0)
+        add_node(self.con, 0, None, 0, source="rule")
         add_node(self.con, 1, 0, 1)
         self.con.execute("INSERT INTO card_node VALUES ('c1', 1)")
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.con.execute("INSERT INTO card_node VALUES ('c1', 1)")
+        self.con.execute("INSERT INTO card_merge VALUES ('c2', 'c1', 1, 0.95)")
+        self.con.execute("INSERT INTO card_merge VALUES ('c3', 'c1', 1, 0.94)")
+        repeats, sessions = self.con.execute("SELECT repeats, merged_sessions FROM card_group").fetchone()
+        self.assertEqual(repeats, 3)
+        self.assertEqual(sorted(json.loads(sessions)), ["c2", "c3"])
 
 
 class IntegrityTest(unittest.TestCase):
@@ -94,54 +105,143 @@ class IntegrityTest(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.con = fresh_db(os.path.join(self.dir, "library.db"))
         arbol_store.up(self.con)
-        add_node(self.con, 0, None, 0)
+        add_node(self.con, 0, None, 0, source="rule")
         add_node(self.con, 1, 0, 1)
         add_node(self.con, 2, 0, 1)
-        for card, node in (("c1", 1), ("c2", 1), ("c3", 2)):
-            self.con.execute("INSERT INTO card_node VALUES (?, ?)", (card, node))
+        self.con.execute("INSERT INTO card_node VALUES ('c1', 1)")
+        self.con.execute("INSERT INTO card_merge VALUES ('c2', 'c1', 1, 0.95)")
+        self.con.execute("INSERT INTO card_node VALUES ('c3', 2)")
 
     def tearDown(self):
         self.con.close()
         shutil.rmtree(self.dir)
 
-    def test_sound_tree_has_no_problems(self):
+    def test_sound_tree_with_a_merge_has_no_problems(self):
         self.assertEqual(arbol_store.integrity(self.con), [])
 
     def test_cycle_is_reported(self):
         add_node(self.con, 3, 2, 2)
         self.con.execute("UPDATE nodes SET parent_id = 3, depth = 3 WHERE id = 2")
-        problems = arbol_store.integrity(self.con)
-        self.assertTrue(any("cycle" in p for p in problems), problems)
+        self.assertTrue(any("cycle" in p for p in arbol_store.integrity(self.con)))
 
     def test_card_without_node_is_reported(self):
         self.con.execute("INSERT INTO cards VALUES ('c9', '')")
         self.assertIn("card c9 is in 0 nodes", arbol_store.integrity(self.con))
 
-    def test_card_on_internal_node_is_reported(self):
-        add_node(self.con, 3, 1, 2)
-        self.con.execute("INSERT INTO cards VALUES ('c4', '')")
-        self.con.execute("INSERT INTO card_node VALUES ('c4', 3)")
-        self.assertIn("node 1 holds cards and has children", arbol_store.integrity(self.con))
+    def test_card_both_linked_and_merged_is_reported(self):
+        self.con.execute("INSERT INTO card_node VALUES ('c2', 1)")
+        problems = arbol_store.integrity(self.con)
+        self.assertIn("card c2 is both linked and merged", problems)
+        self.assertIn("card c2 is in 2 nodes", problems)
 
-    def test_empty_node_is_reported(self):
-        add_node(self.con, 3, 2, 2)
-        self.assertIn("node 3 is empty", arbol_store.integrity(self.con))
+    def test_merge_into_a_card_of_another_node_is_reported(self):
+        self.con.execute("UPDATE card_merge SET node_id = 2 WHERE card_id = 'c2'")
+        self.assertIn("card c2 is merged into c1, which is not in node 2", arbol_store.integrity(self.con))
+
+    def test_card_on_internal_node_and_empty_node_are_reported(self):
+        add_node(self.con, 3, 1, 2)
+        add_node(self.con, 4, 2, 2)
+        problems = arbol_store.integrity(self.con)
+        self.assertIn("node 1 holds cards and has children", problems)
+        self.assertIn("node 3 is empty", problems)
 
     def test_second_root_is_reported(self):
-        add_node(self.con, 9, None, 0, slug="otra")
+        add_node(self.con, 9, None, 0, slug="otra", source="rule")
         self.con.execute("INSERT INTO cards VALUES ('c5', '')")
         self.con.execute("INSERT INTO card_node VALUES ('c5', 9)")
         self.assertIn("expected one root, found 2", arbol_store.integrity(self.con))
 
 
-@unittest.skipUnless(os.path.exists(os.path.join(ARBOL_DIR, "names.json")) and os.path.exists(REAL_DB),
-                     "needs the phase 1 run in data/arbol and ~/biblioteca/data/library.db")
-class PhaseOneTreeTest(unittest.TestCase):
-    def test_phase_one_tree_stores_cleanly_on_a_copy(self):
+class EmbeddingModelCheckTest(unittest.TestCase):
+    def test_a_changed_model_or_revision_is_detected(self):
+        d = tempfile.mkdtemp()
         try:
-            import numpy  # noqa: F401
-        except ImportError:
-            self.skipTest("numpy is not installed")
+            con = fresh_db(os.path.join(d, "library.db"))
+            arbol_store.up(con)
+            add_node(con, 0, None, 0, source="rule", model="intfloat/multilingual-e5-small", revision="abc")
+            con.execute("INSERT INTO card_embedding VALUES ('c1', 'intfloat/multilingual-e5-small', 'abc', x'00')")
+            self.assertEqual(arbol_store.embedding_model_problems(con, "intfloat/multilingual-e5-small", "abc"), [])
+            self.assertEqual(len(arbol_store.embedding_model_problems(con, "intfloat/multilingual-e5-small", "def")), 2)
+            self.assertEqual(len(arbol_store.embedding_model_problems(con, "intfloat/multilingual-e5-base", "abc")), 2)
+            con.close()
+        finally:
+            shutil.rmtree(d)
+
+
+class RebuildKeepsTreeTest(unittest.TestCase):
+    """A full build_index.py rebuild must leave nodes, card_node, card_embedding and card_merge identical."""
+
+    def test_full_rebuild_keeps_the_tree(self):
+        d = tempfile.mkdtemp()
+        try:
+            cards = os.path.join(d, "cards.jsonl")
+            db = os.path.join(d, "library.db")
+            with open(cards, "w") as fh:
+                for i in range(3):
+                    fh.write(json.dumps({"id": "session-%d" % i, "source": "/x", "start": "2026-11-0%dT00:00:00" % (i + 1),
+                                         "end": None, "cwd": "/tmp", "first_message": "tarea %d" % i,
+                                         "files_touched": [], "bash_commands": [], "familiar_terms": ["t%d" % i],
+                                         "familiar_classes": ["read"], "tool_call_count": 0, "error_count": 0,
+                                         "commit_hashes": [], "n_writes": 0, "n_commits": 0, "n_new_files": 0,
+                                         "n_retrieval": 0, "command_classes": [], "file_classes": []}) + "\n")
+            build = [sys.executable, os.path.join(HERE, "build_index.py"), "--cards", cards, "--db", db]
+            subprocess.run(build, check=True, capture_output=True)
+            con = sqlite3.connect(db, isolation_level=None)
+            arbol_store.up(con)
+            add_node(con, 0, None, 0, source="rule")
+            add_node(con, 1, 0, 1, source="human")
+            con.execute("INSERT INTO card_node VALUES ('session-0', 1)")
+            con.execute("INSERT INTO card_merge VALUES ('session-1', 'session-0', 1, 0.97)")
+            con.execute("INSERT INTO card_node VALUES ('session-2', 1)")
+            for c in ("session-0", "session-1", "session-2"):
+                con.execute("INSERT INTO card_embedding VALUES (?, 'm', 'r', x'0102')", (c,))
+            dump = lambda c: {t: c.execute("SELECT * FROM %s ORDER BY 1" % t).fetchall()  # noqa: E731
+                              for t in ("nodes", "card_node", "card_embedding", "card_merge", "schema_migrations")}
+            before = dump(con)
+            con.close()
+            out = subprocess.run(build, check=True, capture_output=True, text=True).stdout
+            self.assertIn("tree tables carried over", out)
+            con = sqlite3.connect(db, isolation_level=None)
+            self.assertEqual(dump(con), before)
+            self.assertEqual(arbol_store.integrity(con), [])
+            self.assertIn("card_group", schema(con))
+            con.close()
+        finally:
+            shutil.rmtree(d)
+
+
+class PlacementHelpersTest(unittest.TestCase):
+    def test_complete_linkage_does_not_chain_duplicates(self):
+        try:
+            import numpy as np
+            import arbol_place
+        except ImportError as exc:
+            self.skipTest("tree venv needed: %s" % exc)
+        # a~b and b~c above 0.92, a~c below: single linkage would chain all three
+        a = np.array([1.0, 0.0])
+        b = np.array([np.cos(0.3), np.sin(0.3)])
+        c = np.array([np.cos(0.6), np.sin(0.6)])
+        vec = {"a": a, "b": b, "c": c}
+        start = {"a": "1", "b": "2", "c": "3"}
+        self.assertLess(float(a @ c), 0.92)
+        canon, merges = arbol_place.merge_duplicates(["a", "b", "c"], vec, start, 0.92)
+        self.assertEqual(len(merges), 1)
+        self.assertEqual(len(canon), 2)
+        for m in merges:
+            self.assertGreater(float(vec[m["card"]] @ vec[m["canonical"]]), 0.92)
+
+    def test_slug_must_share_a_term(self):
+        import arbol_name
+        terms = arbol_name.terms("Benchmarks del modelo 9B en español | proyecto: es-reasoning-finetune")
+        self.assertTrue(arbol_name.shares_term("benchmark-9b", terms))
+        self.assertTrue(arbol_name.shares_term("espanol", terms))
+        self.assertFalse(arbol_name.shares_term("temas-varios", terms))
+        self.assertEqual(arbol_name.slugify("Odín 3 / ADB"), "odin-3-adb")
+
+
+@unittest.skipUnless(os.path.exists(TREE) and os.path.exists(REAL_DB), "needs data/arbol/tree_v2.json and library.db")
+class StoredTreeTest(unittest.TestCase):
+    def test_built_tree_stores_cleanly_on_a_copy(self):
         d = tempfile.mkdtemp()
         try:
             copy = os.path.join(d, "library.db")
@@ -151,14 +251,11 @@ class PhaseOneTreeTest(unittest.TestCase):
             src.close()
             dst.close()
             con = sqlite3.connect(copy, isolation_level=None)
-            if arbol_store.applied(con):
-                arbol_store.down(con)
+            while arbol_store.down(con):
+                pass
             arbol_store.up(con)
-            arbol_store.store(con, ARBOL_DIR, replace=False)
-            import numpy as np
-            ids = [str(c) for c in np.load(os.path.join(ARBOL_DIR, "embeddings.npz"))["ids"]]
-            self.assertEqual(arbol_store.integrity(con, expected_cards=ids), [])
-            self.assertEqual(con.execute("SELECT COUNT(*) FROM card_node").fetchone()[0], len(ids))
+            arbol_store.store(con, TREE, replace=False)
+            self.assertEqual(arbol_store.integrity(con), [])
             con.close()
         finally:
             shutil.rmtree(d)

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Tree phase 1, step 4: apply/revert migration 0001_arbol, store the named tree, and check its integrity.
+"""Topic-tree storage: migrations, storing the built tree, integrity and embedding-model checks.
 
-  arbol_store.py up    [--db PATH]   apply src/migrations/0001_arbol.up.sql (refuses if already applied)
-  arbol_store.py down  [--db PATH]   apply 0001_arbol.down.sql (drops nodes, card_node, card_embedding)
-  arbol_store.py store [--db PATH] [--dir DIR] [--replace]
-                                     write nodes, card_node and card_embedding from data/arbol/{tree,names}.json
-                                     and embeddings.npz in one transaction; refuses a non-empty tree unless --replace
-  arbol_store.py check [--db PATH]   integrity: print problems, exit 1 if any
+  arbol_store.py up    [--db PATH]   apply every pending migration in src/migrations, in order
+  arbol_store.py down  [--db PATH]   revert the latest applied migration
+  arbol_store.py store [--db PATH] [--tree FILE] [--replace]
+                                     write nodes, card_node, card_merge and card_embedding from the built tree
+                                     (data/arbol/tree_v2.json) in one transaction; refuses a non-empty tree
+                                     unless --replace
+  arbol_store.py check [--db PATH]   integrity plus the embedding-model check; exit 1 on any problem
 
-Back up library.db before `up` (the phase 1 run copied it to data/library.db.bak-pre-arbol-<date>).
+Migrations run with foreign_keys OFF (0002 rebuilds nodes). Back up library.db before `up`.
 """
 import argparse
 import datetime as dt
@@ -18,33 +19,83 @@ import sqlite3
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MIGRATIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations")
-NAME = "0001_arbol"
+MIGRATIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations")
+MIGRATIONS = ("0001_arbol", "0002_arbol_v2")
+MODEL = "intfloat/multilingual-e5-small"
 
 
-def applied(con):
+def applied_ids(con):
     has = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone()
-    return bool(has) and bool(con.execute("SELECT 1 FROM schema_migrations WHERE id=?", (NAME,)).fetchone())
+    return {r[0] for r in con.execute("SELECT id FROM schema_migrations")} if has else set()
 
 
-def up(con):
-    """Apply the up migration in one transaction."""
-    if applied(con):
-        raise SystemExit("%s is already applied" % NAME)
-    con.executescript("BEGIN;\n" + open(os.path.join(MIGRATIONS, NAME + ".up.sql")).read() + "\nCOMMIT;")
+def applied(con, name=MIGRATIONS[0]):
+    """Whether one migration is applied (default: the first, 0001_arbol)."""
+    return name in applied_ids(con)
+
+
+def _run(con, name, direction):
+    with open(os.path.join(MIGRATIONS_DIR, "%s.%s.sql" % (name, direction))) as fh:
+        sql = fh.read()
+    con.execute("PRAGMA foreign_keys = OFF")
+    con.executescript("BEGIN;\n" + sql + "\nCOMMIT;")
+
+
+def up(con, until=None):
+    """Apply pending migrations in order, up to and including `until` (default: all). Refuses when none is pending."""
+    done = applied_ids(con)
+    pending = [m for m in MIGRATIONS if m not in done]
+    if until is not None:
+        pending = [m for m in pending if MIGRATIONS.index(m) <= MIGRATIONS.index(until)]
+    if not pending:
+        raise SystemExit("no pending migration")
+    for name in pending:
+        _run(con, name, "up")
+    return pending
 
 
 def down(con):
-    """Apply the down migration in one transaction."""
-    con.executescript("BEGIN;\n" + open(os.path.join(MIGRATIONS, NAME + ".down.sql")).read() + "\nCOMMIT;")
+    """Revert the latest applied migration; returns its name, or None when none is applied."""
+    done = applied_ids(con)
+    latest = next((m for m in reversed(MIGRATIONS) if m in done), None)
+    if latest is not None:
+        _run(con, latest, "down")
+    return latest
+
+
+def current_revision(name=MODEL):
+    """Hugging Face commit of the cached model (refs/main), or 'unknown'."""
+    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+    try:
+        with open(os.path.join(home, "hub", "models--" + name.replace("/", "--"), "refs", "main")) as fh:
+            return fh.read().strip() or "unknown"
+    except OSError:  # no cached model: nothing to compare against
+        return "unknown"
+
+
+def embedding_model_problems(con, model=MODEL, revision=None):
+    """Problems when the stored tree was embedded with another model or revision than the current one.
+
+    Every node and every card_embedding row records its model and revision; any row that differs from
+    (model, revision) means the vectors are stale and the tree must be recomputed.
+    """
+    revision = current_revision(model) if revision is None else revision
+    problems = []
+    for table, mcol, rcol in (("nodes", "embedding_model", "embedding_model_revision"),
+                              ("card_embedding", "model", "revision")):
+        for m, r, n in con.execute("SELECT %s, %s, COUNT(*) FROM %s GROUP BY 1, 2" % (mcol, rcol, table)):
+            if m != model or r != revision:
+                problems.append("%s: %d rows embedded with %s@%s, current is %s@%s; recompute the tree"
+                                % (table, n, m, r, model, revision))
+    return problems
 
 
 def integrity(con, expected_cards=None):
     """Problems with the stored tree, as strings; empty when it is sound.
 
-    Checks: exactly one root at depth 0; every parent exists and depth = parent depth + 1 (which rules out
-    cycles, and they are also walked explicitly); every card of `cards` (or of expected_cards) is in exactly one
-    node; cards sit only on nodes without children; no node has an empty subtree.
+    One root at depth 0; every parent exists, depth = parent depth + 1, no cycle; every card is in exactly one
+    node, either through card_node or merged (card_merge) into a canonical card that is in card_node in the same
+    node, never both; cards sit only on nodes without children; no node has an empty subtree.
     """
     problems = []
     nodes = {r[0]: (r[1], r[2]) for r in con.execute("SELECT id, parent_id, depth FROM nodes")}
@@ -63,7 +114,7 @@ def integrity(con, expected_cards=None):
         children.setdefault(p, []).append(i)
         if d != nodes[p][1] + 1:
             problems.append("node %d depth %d under parent depth %d" % (i, d, nodes[p][1]))
-    for i in nodes:  # explicit cycle walk
+    for i in nodes:
         seen, cur = set(), i
         while cur is not None and cur in nodes:
             if cur in seen:
@@ -71,26 +122,32 @@ def integrity(con, expected_cards=None):
                 break
             seen.add(cur)
             cur = nodes[cur][0]
-    links = con.execute("SELECT card_id, node_id FROM card_node").fetchall()
-    per_card = {}
+    linked = dict(con.execute("SELECT card_id, node_id FROM card_node").fetchall())
+    has_merge = con.execute("SELECT 1 FROM sqlite_master WHERE name='card_merge'").fetchone()
+    merged = {r[0]: (r[1], r[2]) for r in con.execute("SELECT card_id, canonical_id, node_id FROM card_merge")} \
+        if has_merge else {}
     holding = {}
-    for card, node in links:
-        per_card[card] = per_card.get(card, 0) + 1
+    for card, node in linked.items():
         holding[node] = holding.get(node, 0) + 1
         if node not in nodes:
             problems.append("card %s points to missing node %d" % (card, node))
+    for card, (canon, node) in merged.items():
+        if card in linked:
+            problems.append("card %s is both linked and merged" % card)
+        if linked.get(canon) != node:
+            problems.append("card %s is merged into %s, which is not in node %d" % (card, canon, node))
     cards = set(expected_cards) if expected_cards is not None else {r[0] for r in con.execute("SELECT id FROM cards")}
     for card in sorted(cards):
-        if per_card.get(card, 0) != 1:
-            problems.append("card %s is in %d nodes" % (card, per_card.get(card, 0)))
-    for card in sorted(set(per_card) - cards):
-        problems.append("card_node names unknown card %s" % card)
+        n = (card in linked) + (card in merged)
+        if n != 1:
+            problems.append("card %s is in %d nodes" % (card, n))
+    for card in sorted((set(linked) | set(merged)) - cards):
+        problems.append("tree names unknown card %s" % card)
     for node in holding:
         if children.get(node):
             problems.append("node %d holds cards and has children" % node)
 
     def subtree_cards(i):
-        """Cards in i's subtree, walking each node once, so a cycle cannot recurse forever."""
         total, stack, seen = 0, [i], set()
         while stack:
             cur = stack.pop()
@@ -106,33 +163,32 @@ def integrity(con, expected_cards=None):
     return problems
 
 
-def store(con, directory, replace):
-    """Write the named tree; the ids of tree.json become node ids."""
+def store(con, tree_path, replace):
+    """Write the built tree (tree_v2.json) in one transaction; node ids are the tree's ids."""
     import numpy as np
-    tree = json.load(open(os.path.join(directory, "tree.json")))
-    names = json.load(open(os.path.join(directory, "names.json")))["names"]
-    emb = np.load(os.path.join(directory, "embeddings.npz"))
-    model, revision = str(emb["model"]), str(emb["revision"])
+    tree = json.load(open(tree_path))
+    model, revision = tree["model"], tree["revision"]
     if con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] and not replace:
         raise SystemExit("nodes is not empty; pass --replace to overwrite the tree")
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    con.execute("PRAGMA foreign_keys = ON")
     con.execute("BEGIN")
     try:
-        con.execute("DELETE FROM card_node")
-        con.execute("DELETE FROM card_embedding")
-        con.execute("DELETE FROM nodes")
+        for table in ("card_merge", "card_node", "card_embedding", "nodes"):
+            con.execute("DELETE FROM %s" % table)
         for n in sorted(tree["nodes"], key=lambda n: n["depth"]):
-            name = names[str(n["id"])]
-            key_ids = [n["project"]] if n["project"] else []
             con.execute(
                 "INSERT INTO nodes (id, parent_id, slug, title, description, aliases, key_identifiers, depth, created_at,"
                 " updated_at, embedding_model, embedding_model_revision, name_source, centroid)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (n["id"], n["parent"], name["slug"], name["title"], name["description"], "[]", json.dumps(key_ids),
-                 n["depth"], now, now, model, revision, "rule" if n["parent"] is None else "model",
-                 np.asarray(n["centroid"], dtype="<f4").tobytes()))
+                (n["id"], n["parent"], n["slug"], n["title"], n["description"], json.dumps(n.get("aliases", [])),
+                 json.dumps(n.get("key_identifiers", []), ensure_ascii=False), n["depth"], now, now, model, revision,
+                 n["name_source"], np.asarray(n["centroid"], dtype="<f4").tobytes()))
             for card in n["cards"]:
                 con.execute("INSERT INTO card_node VALUES (?, ?)", (card, n["id"]))
+            for m in n.get("merges", []):
+                con.execute("INSERT INTO card_merge VALUES (?, ?, ?, ?)", (m["card"], m["canonical"], n["id"], m["cosine"]))
+        emb = np.load(tree["embeddings"])
         for card, vec in zip(emb["ids"], emb["vectors"]):
             con.execute("INSERT INTO card_embedding VALUES (?,?,?,?)",
                         (str(card), model, revision, np.asarray(vec, dtype="<f4").tobytes()))
@@ -149,25 +205,26 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("command", choices=["up", "down", "store", "check"])
     ap.add_argument("--db", default=os.path.join(ROOT, "data", "library.db"))
-    ap.add_argument("--dir", default=os.path.join(ROOT, "data", "arbol"))
+    ap.add_argument("--tree", default=os.path.join(ROOT, "data", "arbol", "tree_v2.json"))
     ap.add_argument("--replace", action="store_true")
     args = ap.parse_args()
     con = sqlite3.connect(args.db, isolation_level=None)
-    con.execute("PRAGMA foreign_keys = ON")
     try:
         if args.command == "up":
-            up(con)
-        elif args.command == "down":
-            down(con)
-        elif args.command == "store":
-            store(con, args.dir, args.replace)
-        problems = integrity(con) if args.command in ("store", "check") else []
+            print("applied: %s" % ", ".join(up(con)))
+            return 0
+        if args.command == "down":
+            print("reverted: %s" % down(con))
+            return 0
+        if args.command == "store":
+            store(con, args.tree, args.replace)
+        problems = integrity(con) + embedding_model_problems(con)
         for p in problems:
             print(p)
-        if args.command in ("store", "check"):
-            n = con.execute("SELECT depth, COUNT(*) FROM nodes GROUP BY depth ORDER BY depth").fetchall()
-            print("nodes per depth: %s; cards linked: %d; problems: %d" % (
-                dict(n), con.execute("SELECT COUNT(*) FROM card_node").fetchone()[0], len(problems)))
+        n = con.execute("SELECT depth, COUNT(*) FROM nodes GROUP BY depth ORDER BY depth").fetchall()
+        print("nodes per depth: %s; cards linked: %d; merged: %d; problems: %d" % (
+            dict(n), con.execute("SELECT COUNT(*) FROM card_node").fetchone()[0],
+            con.execute("SELECT COUNT(*) FROM card_merge").fetchone()[0], len(problems)))
         return 1 if problems else 0
     finally:
         con.close()

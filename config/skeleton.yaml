@@ -1,0 +1,44 @@
+# Level 1 of the topic tree, fixed by the owner (name_source 'human'). docs/design-arbol.md.
+# Each domain's embedding text is "passage: <title>. <description>. Palabras clave: <keywords>".
+placement:
+  # Added to the cosine of the domain and of the project that the card's working folder maps to
+  # (config/aliases.yaml). It tips close calls toward the folder; it cannot override a clear content match.
+  folder_prior: 0.02
+  # Cards with cosine above this inside the same node are merged into one card (card_merge).
+  duplicate_cosine: 0.92
+  # A leaf with more cards than this is split with Ward into 2..max_children child topics.
+  max_leaf_cards: 8
+  max_children: 8
+  max_depth: 4
+  # Level-2 catch node of every domain for cards that match none of its projects (name_source 'rule').
+  general_slug: general
+  general_title: General
+domains:
+  - slug: ia-local
+    title: IA local
+    description: El modelo local y su entorno de agente, el servidor llama.cpp, la app DeepSeek Harness (dsh) y su port a Linux, el agente, la biblioteca de memoria y la compactación de contexto.
+    keywords: [modelo, llama.cpp, llama-server, dsh, DeepSeek Harness, port Linux, AppImage, agente, preset, plugin, biblioteca, memoria, compactación, contexto, Qwen]
+  - slug: portafolio
+    title: Portafolio
+    description: Proyectos de portafolio con código y evaluación propios, jira-rag, es-reasoning-finetune, local-llm-lab y rust-lab.
+    keywords: [jira-rag, RAG, FastAPI, Docker, es-reasoning-finetune, benchmark, fine-tuning, local-llm-lab, rust-lab, Rust, imgproxy]
+  - slug: trabajo-ea
+    title: Trabajo EA
+    description: Trabajo en la empresa, Synchia y los datos de costos.
+    keywords: [Synchia, costos, datos de costos, empresa, reportes, Excel]
+  - slug: universidad
+    title: Universidad
+    description: Universidad UNIMINUTO, entregas, IASOFT, foros y opción de grado.
+    keywords: [UNIMINUTO, entrega, trabajo, IASOFT, foro, opción de grado, estudio, guía de estudio, Big Data]
+  - slug: equipos-y-sistema
+    title: Equipos y sistema
+    description: Equipos y sistema operativo, la workstation, la consola Odin 3, la ESP32-CAM, Linux y GNOME, el disco.
+    keywords: [workstation, Odin 3, AYN, adb, Android, emulador, ESP32-CAM, Linux, GNOME, extensiones, pantalla, monitor, disco, espacio en disco]
+  - slug: consultas-generales
+    title: Consultas generales
+    description: Preguntas sueltas de conocimiento general, noticias, actualidad, música y trámites.
+    keywords: [pregunta, presidente, noticias, actualidad, clima, rock, banda, música, trámite, Colombia, Venezuela]
+  - slug: pruebas-y-evaluaciones
+    title: Pruebas y evaluaciones
+    description: Sesiones de prueba del agente, verificaciones de herramientas, imágenes y modelos, respuestas exactas y saludos de prueba.
+    keywords: [prueba, test, verificación, describe esta foto, imagen, Reply with exactly, hola, smoke, harness, herramientas]
