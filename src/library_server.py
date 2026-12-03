@@ -13,7 +13,9 @@ Wiring:
 - notifications (no id) never get a reply.
 - ping -> {}; any other unknown request -> error -32601 immediately.
 - the dsh client strips DSH_* env vars, so NO env var is read; the db path
-  is resolved from this script's own absolute path.
+  is resolved from this script's own absolute path. The one exception is
+  BIBLIOTECA_READONLY: when it is "1", the server never writes anything
+  (no refresh, no access counters, no status file; the db is opened read-only).
 - the db is opened once and reopened before each call when its mtime or
   inode changed (atomic replace by the sleep job is picked up).
 """
@@ -39,6 +41,9 @@ DB_PATH = os.path.join(ROOT, "data", "library.db")
 # effect without a restart; fallback when the file or the id is missing.
 CHAR_RATIO_PATH = os.path.join(ROOT, "data", "char_ratio.json")
 CHAR_RATIO_FALLBACK = 2.5
+# Read-only mode (task 5): BIBLIOTECA_READONLY=1 -> no refresh, no access
+# counters, no status file; the db is opened read-only.
+READONLY = os.environ.get("BIBLIOTECA_READONLY") == "1"
 
 # Token budget, measured in Phase 4 step 3 against llama-server /tokenize
 # (5 real Phase 3 queries): worst open 7788 chars / 2793 tokens.
@@ -183,7 +188,8 @@ class Db:
         if self._con is None or key != self._key:
             if self._con is not None:
                 self._con.close()
-            self._con = sqlite3.connect("file:%s?mode=rw" % self.path, uri=True)
+            self._con = sqlite3.connect(
+                "file:%s?mode=%s" % (self.path, "ro" if READONLY else "rw"), uri=True)
             self._key = key
             log("db opened (inode %d, mtime %d)" % (st.st_ino, st.st_mtime_ns))
         return self._con
@@ -228,10 +234,12 @@ def library_search(db, query, project):
     [card] hits (the server is the --touch consumer)."""
     # Phase 5: the index is fresh when the search runs; a refresh failure
     # must never fail the search (log it and search the stale index).
-    try:
-        refresh.refresh(DB_PATH)
-    except Exception as exc:
-        log("refresh failed, searching stale index: %s" % exc)
+    # In read-only mode the refresh is skipped entirely (it would write).
+    if not READONLY:
+        try:
+            refresh.refresh(DB_PATH)
+        except Exception as exc:
+            log("refresh failed, searching stale index: %s" % exc)
     words = query.split()
     if not words:
         return tool_error("empty query")
@@ -254,8 +262,9 @@ def library_search(db, query, project):
         if lines:
             mode = "or"
 
-    # access recorded only for returned [card] hits (same as --touch)
-    if card_hits:
+    # access recorded only for returned [card] hits (same as --touch);
+    # skipped in read-only mode (it would write)
+    if card_hits and not READONLY:
         for sid in card_hits:
             con.execute(
                 "UPDATE cards SET access_count = access_count + 1, "
@@ -778,16 +787,19 @@ def dispatch(method, params, db, cache):
     if method == "initialize":
         requested = params.get("protocolVersion")
         version = requested if requested in SUPPORTED_VERSIONS else DEFAULT_VERSION
+        instructions = (
+            "Persistent memory of past sessions. Call library_search(query) "
+            "when the user's request mentions a project, tool, path or problem "
+            "that may have come up before; call library_open(id) to read a card. "
+            "Use the library tools, not MCP resources: this server exposes no resources."
+        )
+        if READONLY:
+            instructions += " (read-only mode: access counters are not updated)"
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "biblioteca", "version": SERVER_VERSION},
-            "instructions": (
-                "Persistent memory of past sessions. Call library_search(query) "
-                "when the user's request mentions a project, tool, path or problem "
-                "that may have come up before; call library_open(id) to read a card. "
-                "Use the library tools, not MCP resources: this server exposes no resources."
-            ),
+            "instructions": instructions,
         }
     if method == "ping":
         return {}
@@ -867,11 +879,14 @@ def _write_server_status():
 def main():
     # Phase 5: refresh once at startup (a search right after boot sees a
     # fresh index even if no search-triggered refresh has run yet).
-    try:
-        refresh.refresh(DB_PATH)
-    except Exception as exc:
-        log("refresh failed at startup: %s" % exc)
-    _write_server_status()
+    # Skipped in read-only mode (it would write); the status file is never
+    # written in read-only mode either.
+    if not READONLY:
+        try:
+            refresh.refresh(DB_PATH)
+        except Exception as exc:
+            log("refresh failed at startup: %s" % exc)
+        _write_server_status()
     db = Db(DB_PATH)
     cache = collections.OrderedDict()
     log("starting (db %s)" % DB_PATH)
