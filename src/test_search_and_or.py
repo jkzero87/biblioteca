@@ -21,6 +21,7 @@ Run: python3 src/test_search_and_or.py
 import datetime
 import json
 import os
+import pytest
 import re
 import sqlite3
 import subprocess
@@ -142,9 +143,28 @@ def run_cli(words, dbpath):
     return out[:-1], out[-1]
 
 
-def test_cli_fallback():
+
+@pytest.fixture(scope="module")
+def test_db(tmp_path_factory):
+    """Throwaway fixture DB in a temp dir (never data/library.db); sets
+    _TEST_DB for the module and restores the previous value afterwards."""
+    tmp = tmp_path_factory.mktemp("libtest")
+    db = os.path.join(str(tmp), "library.db")
+    build_db(db)
+    old = os.environ.get("_TEST_DB")
+    os.environ["_TEST_DB"] = db
+    try:
+        yield db
+    finally:
+        if old is None:
+            os.environ.pop("_TEST_DB", None)
+        else:
+            os.environ["_TEST_DB"] = old
+
+
+def test_cli_fallback(test_db):
     """5-word real query: AND empty -> OR fallback, footer consistent."""
-    body, footer = run_cli(REAL_QUERY.split(), os.environ["_TEST_DB"])
+    body, footer = run_cli(REAL_QUERY.split(), test_db)
     assert "(no results)" not in body, body
     assert ids_of(body) == {A_ID, B_ID, C_ID}, body
     assert all(l.startswith("[card] ") for l in body), body
@@ -153,28 +173,28 @@ def test_cli_fallback():
     assert " OR " in footer, footer
 
 
-def test_cli_and_first():
+def test_cli_and_first(test_db):
     """AND matches A only; OR would match A, B, C. Must report A only, and."""
-    body, footer = run_cli("de_postgres compose".split(), os.environ["_TEST_DB"])
+    body, footer = run_cli("de_postgres compose".split(), test_db)
     assert ids_of(body) == {A_ID}, body
     assert all(l.startswith("[card] ") for l in body), body
     assert footer.startswith("[1 results"), footer
     assert "mode=and" in footer, footer
 
 
-def test_cli_no_match():
+def test_cli_no_match(test_db):
     """Nothing matches: body is the sentinel, footer counts 0 (was 1)."""
-    body, footer = run_cli("zebra xkcd".split(), os.environ["_TEST_DB"])
+    body, footer = run_cli("zebra xkcd".split(), test_db)
     assert body == ["(no results)"], body
     assert footer.startswith("[0 results"), footer
     assert "mode=and" in footer, footer
 
 
-def test_run_search_direct():
+def test_run_search_direct(test_db):
     """AND via run_search directly: A only, card_hits tracks level-1 ids."""
     sys.path.insert(0, SRC)
     import search
-    con = sqlite3.connect("file:%s?mode=ro" % os.environ["_TEST_DB"], uri=True)
+    con = sqlite3.connect("file:%s?mode=ro" % test_db, uri=True)
     words = "de_postgres compose".split()
     lines, seen, card_hits = search.run_search(
         con, words, search.fts_query(" ".join(words)), None, NOW)
@@ -202,14 +222,14 @@ def check_cards(body, n_expected, trailer, n_results):
     assert "[truncated" not in trailer, trailer
 
 
-def test_server():
+def test_server(test_db):
     """MCP path: fallback + mode in trailer; 2+ cards are ALL shown with
     their complete header lines and the trailer stays whole; access only
     on [card] hits."""
     sys.path.insert(0, SRC)
     import library_server
     library_server.refresh = types.SimpleNamespace(refresh=lambda p: None)
-    db = library_server.Db(os.environ["_TEST_DB"])
+    db = library_server.Db(test_db)
     try:
         text = library_server.library_search(db, REAL_QUERY, None)["content"][0]["text"]
         lines = text.rstrip("\n").split("\n")
@@ -218,7 +238,7 @@ def test_server():
         # 3 matches -> all 3 cards shown in full; nothing is cut.
         check_cards(body, 3, trailer, 3)
 
-        con = sqlite3.connect(os.environ["_TEST_DB"])
+        con = sqlite3.connect(test_db)
         for sid in (A_ID, B_ID, C_ID):  # [card] hits: access recorded
             acc, last = con.execute(
                 "SELECT access_count, last_accessed FROM cards WHERE id = ?",
@@ -257,12 +277,17 @@ def test_server_max_cards():
 
 def main():
     tmp = tempfile.mkdtemp(prefix="libtest-")
-    os.environ["_TEST_DB"] = os.path.join(tmp, "library.db")
-    build_db(os.environ["_TEST_DB"])
-    tests = [test_cli_fallback, test_cli_and_first, test_cli_no_match,
-             test_run_search_direct, test_server, test_server_max_cards]
+    db = os.path.join(tmp, "library.db")
+    build_db(db)
+    os.environ["_TEST_DB"] = db
+    tests_with_db = [test_cli_fallback, test_cli_and_first, test_cli_no_match,
+                     test_run_search_direct, test_server]
+    tests = tests_with_db + [test_server_max_cards]
     for t in tests:
-        t()
+        if t in tests_with_db:
+            t(db)
+        else:
+            t()
         print("PASS %s" % t.__name__)
     print("PASS: all AND/OR tests (%d)" % len(tests))
 

@@ -37,15 +37,16 @@ export function resolveConfig(config) {
 }
 
 /**
- * Read every card's familiarity terms and start from library.db over a read-only connection.
+ * Read every card's familiarity terms, start and familiar class lists from library.db over a read-only connection.
  * @param {string} dbPath - absolute path to library.db.
- * @returns {{id: string, terms: string, start: string | null}[]} one row per card.
+ * @returns {{id: string, terms: string, start: string | null, familiarTerms: string, familiarClasses: string}[]} one row per card.
  */
 export function readRows(dbPath) {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     return db.prepare(
-      "SELECT f.c0 AS id, f.c1 AS terms, c.start AS start FROM familiar_fts_content f JOIN cards c ON c.id = f.c0",
+      "SELECT f.c0 AS id, f.c1 AS terms, c.start AS start, c.familiar_terms AS familiarTerms, c.familiar_classes AS familiarClasses "
+      + "FROM familiar_fts_content f JOIN cards c ON c.id = f.c0",
     ).all();
   } finally {
     db.close();

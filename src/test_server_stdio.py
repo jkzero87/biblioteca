@@ -376,3 +376,145 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ---------------- pytest: read-only mode (BIBLIOTECA_READONLY=1) ----------------
+#
+# These tests build their own shadow tree (same layout as main()) under
+# pytest's tmp_path and spawn the shadow library_server.py over stdio,
+# so data/library.db is only read (to make the copy) and never written.
+import hashlib
+
+
+def _readonly_shadow_tree(tmp_path):
+    """Shadow copy of the library in tmp_path; returns the shadow db path."""
+    os.makedirs(os.path.join(tmp_path, "data"))
+    os.makedirs(os.path.join(tmp_path, "src"))
+    for name in ("library.db", "char_ratio.json"):
+        shutil.copyfile(os.path.join(ROOT, "data", name),
+                        os.path.join(tmp_path, "data", name))
+    for name in ("library_server", "search", "extract",
+                 "refresh", "build_index"):
+        shutil.copyfile(os.path.join(ROOT, "src", name + ".py"),
+                        os.path.join(tmp_path, "src", name + ".py"))
+    return os.path.join(tmp_path, "data", "library.db")
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _card_access_counts(db):
+    import sqlite3
+    con = sqlite3.connect(db)
+    try:
+        return {r[0]: (r[1] or 0) for r in con.execute(
+            "SELECT id, access_count FROM cards")}
+    finally:
+        con.close()
+
+
+def _server_env(readonly):
+    env = dict(os.environ)
+    if readonly:
+        env["BIBLIOTECA_READONLY"] = "1"
+    else:
+        env.pop("BIBLIOTECA_READONLY", None)
+    return env
+
+
+def _stdio_call(proc, method, mid=None, params=None):
+    msg = {"jsonrpc": "2.0", "method": method}
+    if mid is not None:
+        msg["id"] = mid
+    if params is not None:
+        msg["params"] = params
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+    return json.loads(proc.stdout.readline())
+
+
+def _run_stdio_server(tmp_path, env, calls):
+    """Spawn the shadow server and send initialize + the given tools/call
+    lists (each a (name, arguments) tuple). Returns the tools/call replies.
+    Closes stdin and waits for the server to exit."""
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(tmp_path, "src", "library_server.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+    )
+    try:
+        inst = _stdio_call(proc, "initialize", mid=1, params={
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test_readonly", "version": "0.1.0"},
+        })
+        assert inst.get("result", {}).get("protocolVersion") == "2025-11-25", inst
+        proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        proc.stdin.flush()
+        replies = []
+        for i, (name, args) in enumerate(calls, start=2):
+            replies.append(_stdio_call(proc, "tools/call", mid=i, params={
+                "name": name, "arguments": args,
+            }))
+        return replies
+    finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        try:
+            rc = proc.wait(timeout=10)
+            assert rc == 0, "shadow server exited with %r" % rc
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+            raise
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+
+
+def test_readonly_mode_leaves_files_and_counters_unchanged(tmp_path):
+    """BIBLIOTECA_READONLY=1: search and open run through the stdio server;
+    the shadow db file is byte-identical afterwards and every card's
+    access_count is unchanged; no server_status.json is written."""
+    db = _readonly_shadow_tree(tmp_path)
+    status = os.path.join(tmp_path, "data", "server_status.json")
+    sha_before = _sha256_file(db)
+    counts_before = _card_access_counts(db)
+    assert not os.path.exists(status)
+
+    replies = _run_stdio_server(tmp_path, _server_env(True), [
+        ("library_search", {"query": QUERY}),
+        ("library_open", {"id": SID}),
+    ])
+    search_res = replies[0].get("result", {})
+    open_res = replies[1].get("result", {})
+    assert search_res.get("isError") is False, replies[0]
+    assert open_res.get("isError") is False, replies[1]
+
+    assert _card_access_counts(db) == counts_before, "access_count changed"
+    assert _sha256_file(db) == sha_before, "db bytes changed"
+    assert not os.path.exists(status), "server_status.json was written"
+
+
+def test_non_readonly_mode_still_increments_access_count(tmp_path):
+    """Without BIBLIOTECA_READONLY, library_search increments access_count
+    for the returned [card] hits, as before."""
+    db = _readonly_shadow_tree(tmp_path)
+    counts_before = _card_access_counts(db)
+
+    replies = _run_stdio_server(tmp_path, _server_env(False), [
+        ("library_search", {"query": QUERY}),
+    ])
+    search_res = replies[0].get("result", {})
+    assert search_res.get("isError") is False, replies[0]
+
+    counts_after = _card_access_counts(db)
+    assert counts_after.keys() == counts_before.keys()
+    assert sum(counts_after.values()) > sum(counts_before.values()), (
+        "access_count did not increase: %s -> %s" % (counts_before, counts_after))
