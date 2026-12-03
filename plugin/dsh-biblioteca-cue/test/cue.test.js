@@ -1,15 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  CUE_SOURCE_KIND, buildIndex, cueLine, cueSource, cueText, eligible, habituatedTerms, idf, selectCues, tokenize,
+  CUE_SOURCE_KIND, buildIndex, cueLine, cueSource, cueText, eligible, habituatedTerms, idf, isPathEntry, selectCues, tokenize,
   userText,
 } from "../lib/cue.js";
 
 const rows = [
-  { id: "session-aaaaaaaa-0000", terms: "cd ~/rust-lab && cargo build -p imgproxy\n/home/jkzero/rust-lab/imgproxy/src/convert.rs", start: "2026-10-23T20:39:51" },
-  { id: "session-bbbbbbbb-0000", terms: "adb shell am start gamenative\nadb logcat", start: "2026-11-07T02:02:26" },
-  { id: "session-cccccccc-0000", terms: "adb devices\npython3 bench/belebele.py", start: "2026-10-20T21:59:36" },
-  { id: "session-dddddddd-0000", terms: "python3 bench/belebele.py --label base9b", start: "2026-10-21T00:00:25" },
+  { id: "session-aaaaaaaa-0000", start: "2026-10-23T20:39:51",
+    familiarTerms: JSON.stringify(["/home/jkzero/rust-lab/imgproxy/src/convert.rs"]),
+    familiarClasses: JSON.stringify(["write"]) },
+  { id: "session-bbbbbbbb-0000", start: "2026-11-07T02:02:26",
+    familiarTerms: JSON.stringify(["/home/jkzero/Games/gamenative/logcat.log"]),
+    familiarClasses: JSON.stringify(["read"]) },
+  { id: "session-cccccccc-0000", start: "2026-10-20T21:59:36",
+    familiarTerms: JSON.stringify(["/home/jkzero/bench/belebele.py"]),
+    familiarClasses: JSON.stringify(["read"]) },
+  { id: "session-dddddddd-0000", start: "2026-10-21T00:00:25",
+    familiarTerms: JSON.stringify(["/home/jkzero/bench/belebele.py", "/home/jkzero/bench/base9b-run.py"]),
+    familiarClasses: JSON.stringify(["read", "commit"]) },
 ];
 const index = buildIndex(rows);
 
@@ -91,11 +99,11 @@ test("cue text and logged source follow the approved format", () => {
 
 test("use weight: an older card with a commit entry beats a newer card with a read entry", () => {
   const rows = [
-    { id: "session-aaaaaaaa-0000", terms: "zebra planja", start: "2026-10-01T00:00:00",
-      familiarTerms: JSON.stringify(["cd ~/zebra && zebra planja && git commit -m zebra"]),
+    { id: "session-aaaaaaaa-0000", start: "2026-10-01T00:00:00",
+      familiarTerms: JSON.stringify(["/home/jkzero/zebra/planja.md"]),
       familiarClasses: JSON.stringify(["commit"]) },
-    { id: "session-bbbbbbbb-0000", terms: "zebra planja", start: "2026-10-05T00:00:00",
-      familiarTerms: JSON.stringify(["zebra planja"]),
+    { id: "session-bbbbbbbb-0000", start: "2026-10-05T00:00:00",
+      familiarTerms: JSON.stringify(["/home/jkzero/zebra/planja.md"]),
       familiarClasses: JSON.stringify(["read"]) },
   ];
   const cues = selectCues(buildIndex(rows), "zebra", { minIdf: 0, maxCues: 2 });
@@ -104,11 +112,11 @@ test("use weight: an older card with a commit entry beats a newer card with a re
 
 test("use weight: equal weights fall back to the newest card", () => {
   const rows = [
-    { id: "session-aaaaaaaa-0000", terms: "quokka ramsom", start: "2026-10-01T00:00:00",
-      familiarTerms: JSON.stringify(["quokka ramsom"]),
+    { id: "session-aaaaaaaa-0000", start: "2026-10-01T00:00:00",
+      familiarTerms: JSON.stringify(["/home/jkzero/quokka/ramsom.md"]),
       familiarClasses: JSON.stringify(["write"]) },
-    { id: "session-bbbbbbbb-0000", terms: "quokka ramsom", start: "2026-10-05T00:00:00",
-      familiarTerms: JSON.stringify(["quokka ramsom"]),
+    { id: "session-bbbbbbbb-0000", start: "2026-10-05T00:00:00",
+      familiarTerms: JSON.stringify(["/home/jkzero/quokka/ramsom.md"]),
       familiarClasses: JSON.stringify(["write"]) },
   ];
   const cues = selectCues(buildIndex(rows), "quokka", { minIdf: 0, maxCues: 2 });
@@ -117,13 +125,44 @@ test("use weight: equal weights fall back to the newest card", () => {
 
 test("use weight: entries missing classes sort as weight 1 and still beat a worse class", () => {
   const rows = [
-    { id: "session-aaaaaaaa-0000", terms: "walrus bimble", start: "2026-10-05T00:00:00",
-      familiarTerms: JSON.stringify(["walrus bimble"]),
+    { id: "session-aaaaaaaa-0000", start: "2026-10-05T00:00:00",
+      familiarTerms: JSON.stringify(["/home/jkzero/walrus/bimble.md"]),
       familiarClasses: JSON.stringify(["read"]) },
-    { id: "session-bbbbbbbb-0000", terms: "walrus bimble", start: "2026-10-01T00:00:00",
-      familiarTerms: JSON.stringify(["walrus bimble"]),
+    { id: "session-bbbbbbbb-0000", start: "2026-10-01T00:00:00",
+      familiarTerms: JSON.stringify(["/home/jkzero/walrus/bimble.md"]),
       familiarClasses: JSON.stringify(["write"]) },
   ];
   const cues = selectCues(buildIndex(rows), "walrus", { minIdf: 0, maxCues: 2 });
   assert.equal(cues[0].cardId, "session-bbbbbbbb-0000");
+});
+
+test("isPathEntry accepts whitespace-free absolute and tilde paths only", () => {
+  assert.equal(isPathEntry("/home/x/a.md"), true);
+  assert.equal(isPathEntry("~/repo/b.py"), true);
+  assert.equal(isPathEntry("cd ~/repo && ls"), false);
+  assert.equal(isPathEntry("git commit -m x"), false);
+  assert.equal(isPathEntry("/home/x/a b.md"), false);
+});
+
+test("a card whose only mention of a word is in a bash command produces no cue for it", () => {
+  const rows = [
+    { id: "session-cmd-0000-0000", start: "2026-11-01T00:00:00",
+      familiarTerms: JSON.stringify(["cd ~/repo && cargo run"]),
+      familiarClasses: JSON.stringify(["write"]) },
+  ];
+  const index = buildIndex(rows);
+  assert.equal(index.df.size, 0);
+  assert.deepEqual(selectCues(index, "cargo", { minIdf: 0, maxCues: 2 }), []);
+});
+
+test("a card with that word in a path does produce a cue for it", () => {
+  const rows = [
+    { id: "session-path-0000-0000", start: "2026-11-01T00:00:00",
+      familiarTerms: JSON.stringify(["/home/jkzero/repo/cargo-run.sh"]),
+      familiarClasses: JSON.stringify(["write"]) },
+  ];
+  const index = buildIndex(rows);
+  const cues = selectCues(index, "cargo", { minIdf: 0, maxCues: 2 });
+  assert.equal(cues.length, 1);
+  assert.equal(cues[0].cardId, "session-path-0000-0000");
 });

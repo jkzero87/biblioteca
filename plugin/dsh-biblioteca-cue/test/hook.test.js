@@ -13,8 +13,9 @@ function writeDb(path, cards) {
   db.exec("CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, start TEXT, familiar_terms TEXT, familiar_classes TEXT)");
   db.exec("CREATE TABLE IF NOT EXISTS familiar_fts_content (id INTEGER PRIMARY KEY, c0, c1)");
   db.exec("DELETE FROM cards; DELETE FROM familiar_fts_content;");
-  for (const [id, terms, start] of cards) {
-    db.prepare("INSERT INTO cards (id, start, familiar_terms, familiar_classes) VALUES (?, ?, ?, ?)").run(id, start, "[]", "[]");
+  for (const [id, start, terms, familiar] of cards) {
+    db.prepare("INSERT INTO cards (id, start, familiar_terms, familiar_classes) VALUES (?, ?, ?, ?)")
+      .run(id, start, JSON.stringify([familiar]), JSON.stringify(["read"]));
     db.prepare("INSERT INTO familiar_fts_content (c0, c1) VALUES (?, ?)").run(id, terms);
   }
   db.close();
@@ -46,9 +47,9 @@ test("hook: appends one logged cue message on step 1, nothing on later steps, th
   try {
     const db = join(dir, "library.db");
     writeDb(db, [
-      ["session-a", "cargo build -p imgproxy", "2026-10-23T20:39:51"],
-      ["session-b", "adb shell gamenative", "2026-11-07T02:02:26"],
-      ["session-c", "ls", "2026-11-07T02:02:26"],
+      ["session-a", "2026-10-23T20:39:51", "cargo build -p imgproxy", "/home/jkzero/imgproxy/main.rs"],
+      ["session-b", "2026-11-07T02:02:26", "adb shell gamenative", "/home/jkzero/gamenative/logcat.log"],
+      ["session-c", "2026-11-07T02:02:26", "ls", "/home/jkzero/ls.txt"],
     ]);
     const { preStep, logs } = harness({ dbPath: db, minIdf: 1.0 });
     const agent = { session: { id: "session-now", snapshotEvents: () => [] } };
@@ -68,7 +69,7 @@ test("hook: appends one logged cue message on step 1, nothing on later steps, th
     const again = await preStep({ agent: habituated, step: 1, signal }, enter([userMessage("imgproxy gamenative")]));
     assert.equal(again.messages.length, 1);
 
-    writeDb(db, [["session-d", "pytest jira", "2026-11-18T19:00:00"], ["session-e", "ls", "2026-11-18T19:00:00"], ["session-f", "ls", "2026-11-18T19:00:00"]]);
+    writeDb(db, [["session-d", "2026-11-18T19:00:00", "pytest jira", "/home/jkzero/pytest/run.py"], ["session-e", "2026-11-18T19:00:00", "ls", "/home/jkzero/ls.txt"], ["session-f", "2026-11-18T19:00:00", "ls", "/home/jkzero/ls2.txt"]]);
     const reloaded = await preStep({ agent, step: 1, signal }, enter([userMessage("pytest")]));
     assert.equal(reloaded.messages[1].source.cues[0].cardId, "session-d");
     assert.ok(logs.some((l) => l.includes("index reloaded")));
@@ -81,7 +82,7 @@ test("hook: rejected decisions and steps without user text pass through unchange
   const dir = mkdtempSync(join(tmpdir(), "cue-"));
   try {
     const db = join(dir, "library.db");
-    writeDb(db, [["session-a", "imgproxy", "2026-10-23T20:39:51"], ["session-b", "ls", "2026-10-23T20:39:51"]]);
+    writeDb(db, [["session-a", "2026-10-23T20:39:51", "imgproxy", "/home/jkzero/imgproxy/main.rs"], ["session-b", "2026-10-23T20:39:51", "ls", "/home/jkzero/ls.txt"]]);
     const { preStep } = harness({ dbPath: db, minIdf: 0.5 });
     const agent = { session: { id: "x", snapshotEvents: () => [] } };
     const signal = new AbortController().signal;

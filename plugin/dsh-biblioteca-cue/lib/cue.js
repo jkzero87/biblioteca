@@ -42,6 +42,20 @@ export function eligible(token) {
 }
 
 /**
+ * Whether a familiar entry may contribute to the index: a file path only. Kept entries are absolute paths ("/...")
+ * or tilde paths ("~/...") with no whitespace anywhere; command prose, bare words and paths with spaces are dropped.
+ * @param {string} entry - one familiar entry (a full familiar term from the card's JSON lists).
+ * @returns {boolean} true for whitespace-free absolute or tilde paths.
+ */
+export function isPathEntry(entry) {
+  if (typeof entry !== "string") return false;
+  const isAbsolute = entry.startsWith("/") && entry.length > 1;
+  const isTilde = entry.startsWith("~/") && entry.length > 2;
+  if (!isAbsolute && !isTilde) return false;
+  return !/\s/.test(entry);
+}
+
+/**
  * Weight of one familiar entry by its class: commit 3, write 2, any other class 1.
  * @param {string} cls - the entry's class as stored in the card's familiar_classes list.
  * @returns {number} the entry's weight.
@@ -73,26 +87,29 @@ function familiarEntries(row) {
 
 /**
  * Build the in-memory cue index.
- * @param {{id: string, terms: string, start: string | null, familiarTerms?: string, familiarClasses?: string}[]} rows -
- *   one row per library card: the session id, its familiar_fts terms_text, the card start (ISO, UTC without a zone,
- *   as the library stores it), and the card's familiar term/class JSON lists (optional).
+ * @param {{id: string, terms?: string, start: string | null, familiarTerms?: string, familiarClasses?: string}[]} rows -
+ *   one row per library card: the session id, its familiar_fts terms_text (ignored), the card start (ISO, UTC without a zone,
+ *   as the library stores it), and the card's familiar term/class JSON lists (optional). The row's index terms come from
+ *   the familiar entries that are file paths (see {@link isPathEntry}), rebuilt as the space-joined kept entries, so a
+ *   command or prose entry never contributes tokens.
  * @returns {{n: number, df: Map<string, number>, cards: Map<string, {id: string, startMs: number, weight: number}[]>}}
  *   the card count, per-token document frequency, and per-token cards ranked by weight (commit 3, write 2, other 1,
- *   max over the card's familiar entries containing the token), then newest first.
+ *   max over the card's path entries containing the token), then newest first.
  */
 export function buildIndex(rows) {
   const df = new Map();
   const cards = new Map();
   for (const row of rows) {
     const startMs = row.start ? Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(row.start) ? row.start : `${row.start}Z`) : 0;
-    const entries = familiarEntries(row);
+    const entries = familiarEntries(row).filter((e) => isPathEntry(e.text));
+    const termsText = entries.map((e) => e.text).join(" ");
     const tokenWeight = new Map();
     for (const e of entries) {
       for (const token of new Set(tokenize(e.text))) {
         if ((tokenWeight.get(token) ?? 0) < e.weight) tokenWeight.set(token, e.weight);
       }
     }
-    for (const token of new Set(tokenize(row.terms ?? "").filter(eligible))) {
+    for (const token of new Set(tokenize(termsText).filter(eligible))) {
       df.set(token, (df.get(token) ?? 0) + 1);
       const weight = tokenWeight.get(token) ?? 1;
       const list = cards.get(token);
