@@ -109,6 +109,7 @@ function apply(ctx, config) {
       excludeId: agent.session.id,
       nowMs: Date.now(),
       pathsOnly: true,
+      folderWords: true,
       workspace,
       home: homedir(),
     });

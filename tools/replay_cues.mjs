@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // replay_cues.mjs — replay the cues logged in real dsh sessions under three selection modes and compare.
-//   A = path-only query + workspace scope (current branch)   B = any word + workspace scope   C = as before (any word, any repo)
+//   A = path-only query + workspace scope   A+ = A plus plain words that are folder names (current hook)
+//   B = any word + workspace scope   C = as before (any word, any repo)
 // Usage: node tools/replay_cues.mjs <library.db> <sessions-root> <since-ISO> [home]
 // Reads only. For each logged biblioteca-cue message it takes the user text that preceded it in the same session,
 // rebuilds the cue with each mode (same index, nowMs = the cue's time, excludeId = the session), and prints a summary.
@@ -84,6 +85,7 @@ cases.sort((a, b) => a.time - b.time);
 const base = { minIdf: 5.0, maxCues: 2 };
 const modes = {
   A: (c) => ({ ...base, pathsOnly: true, workspace: c.workspace ?? undefined, home }),
+  "A+": (c) => ({ ...base, pathsOnly: true, folderWords: true, workspace: c.workspace ?? undefined, home }),
   B: (c) => ({ ...base, pathsOnly: false, workspace: c.workspace ?? undefined, home }),
   C: () => ({ ...base }),
 };
@@ -98,7 +100,7 @@ for (const c of cases) {
   for (const [m, optsOf] of Object.entries(modes)) {
     out[m] = selectCues(index, c.text, { ...optsOf(c), excludeId: c.sid, nowMs: c.time });
   }
-  for (const k of ["logged", "A", "B", "C"]) {
+  for (const k of ["logged", "A", "A+", "B", "C"]) {
     for (const q of out[k]) {
       tally[k].cues++;
       if (inWs(q.cardId, c.workspace)) tally[k].same++; else tally[k].other++;
@@ -108,12 +110,12 @@ for (const c of cases) {
   if (key(out.C) === key(out.logged)) cMatchesLogged++;
   const fmt = (list) => list.length ? list.map((q) => `${q.term}${inWs(q.cardId, c.workspace) ? "" : "*"}`).join(" ") : "-";
   const hhmm = new Date(c.time).toISOString().slice(11, 16);
-  lines.push(`${hhmm}Z ${c.sid.slice(8, 16)} logged[${fmt(out.logged)}] A[${fmt(out.A)}] B[${fmt(out.B)}] C[${fmt(out.C)}]`);
+  lines.push(`${hhmm}Z ${c.sid.slice(8, 16)} logged[${fmt(out.logged)}] A[${fmt(out.A)}] A+[${fmt(out["A+"])}] B[${fmt(out.B)}] C[${fmt(out.C)}]`);
 }
 console.log(`decoder: ${ZSTD_CLI ? "zstd CLI" : "node frame-by-frame"}`);
 console.log(`cue events replayed: ${cases.length} (since ${sinceIso}); C reproduces the logged cues in ${cMatchesLogged}/${cases.length}`);
 console.log("mode    cues  same-workspace  other-workspace");
-for (const k of ["logged", "A", "B", "C"]) {
+for (const k of ["logged", "A", "A+", "B", "C"]) {
   const t = tally[k];
   console.log(`${k.padEnd(7)} ${String(t.cues).padStart(4)}  ${String(t.same).padStart(14)}  ${String(t.other).padStart(15)}`);
 }
