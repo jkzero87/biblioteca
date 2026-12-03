@@ -42,25 +42,65 @@ export function eligible(token) {
 }
 
 /**
+ * Weight of one familiar entry by its class: commit 3, write 2, any other class 1.
+ * @param {string} cls - the entry's class as stored in the card's familiar_classes list.
+ * @returns {number} the entry's weight.
+ */
+function classWeight(cls) {
+  return cls === "commit" ? 3 : cls === "write" ? 2 : 1;
+}
+
+/**
+ * Parse a card's familiar entries from their two JSON lists (parallel, term-by-class).
+ * @param {{familiarTerms?: string, familiarClasses?: string}} row - the card row.
+ * @returns {{text: string, weight: number}[]} the entries that parse, weight per {@link classWeight}.
+ */
+function familiarEntries(row) {
+  let terms = [], classes = [];
+  try {
+    const t = JSON.parse(row.familiarTerms ?? "[]");
+    if (Array.isArray(t)) terms = t;
+  } catch { /* unparseable terms: no entries */ }
+  try {
+    const c = JSON.parse(row.familiarClasses ?? "[]");
+    if (Array.isArray(c)) classes = c;
+  } catch { /* unparseable classes: no entries */ }
+  const n = Math.min(terms.length, classes.length);
+  const entries = [];
+  for (let i = 0; i < n; i++) entries.push({ text: String(terms[i]), weight: classWeight(String(classes[i] ?? "")) });
+  return entries;
+}
+
+/**
  * Build the in-memory cue index.
- * @param {{id: string, terms: string, start: string | null}[]} rows - one row per library card: the session id,
- *   its familiar_fts terms_text, and the card start (ISO, UTC without a zone, as the library stores it).
- * @returns {{n: number, df: Map<string, number>, cards: Map<string, {id: string, startMs: number}[]>}} the card count,
- *   per-token document frequency, and per-token cards newest first.
+ * @param {{id: string, terms: string, start: string | null, familiarTerms?: string, familiarClasses?: string}[]} rows -
+ *   one row per library card: the session id, its familiar_fts terms_text, the card start (ISO, UTC without a zone,
+ *   as the library stores it), and the card's familiar term/class JSON lists (optional).
+ * @returns {{n: number, df: Map<string, number>, cards: Map<string, {id: string, startMs: number, weight: number}[]>}}
+ *   the card count, per-token document frequency, and per-token cards ranked by weight (commit 3, write 2, other 1,
+ *   max over the card's familiar entries containing the token), then newest first.
  */
 export function buildIndex(rows) {
   const df = new Map();
   const cards = new Map();
   for (const row of rows) {
     const startMs = row.start ? Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(row.start) ? row.start : `${row.start}Z`) : 0;
+    const entries = familiarEntries(row);
+    const tokenWeight = new Map();
+    for (const e of entries) {
+      for (const token of new Set(tokenize(e.text))) {
+        if ((tokenWeight.get(token) ?? 0) < e.weight) tokenWeight.set(token, e.weight);
+      }
+    }
     for (const token of new Set(tokenize(row.terms ?? "").filter(eligible))) {
       df.set(token, (df.get(token) ?? 0) + 1);
+      const weight = tokenWeight.get(token) ?? 1;
       const list = cards.get(token);
-      if (list) list.push({ id: row.id, startMs });
-      else cards.set(token, [{ id: row.id, startMs }]);
+      if (list) list.push({ id: row.id, startMs, weight });
+      else cards.set(token, [{ id: row.id, startMs, weight }]);
     }
   }
-  for (const list of cards.values()) list.sort((a, b) => b.startMs - a.startMs || (a.id < b.id ? -1 : 1));
+  for (const list of cards.values()) list.sort((a, b) => b.weight - a.weight || b.startMs - a.startMs || (a.id < b.id ? -1 : 1));
   return { n: rows.length, df, cards };
 }
 
@@ -78,7 +118,8 @@ export function idf(index, token) {
 /**
  * Choose the cues for one user message.
  * Every distinct eligible token whose IDF reaches `minIdf` and that is not habituated is a candidate; its card is
- * the newest card holding it other than `excludeId` and started before `nowMs`. Candidates are ranked by IDF
+ * the card whose familiar entries containing it reach the highest weight (commit 3, write 2, any other class 1),
+ * ties to the newest card, other than `excludeId` and started before `nowMs`. Candidates are ranked by IDF
  * (ties: newer card, then token), and at most `maxCues` are returned, one per card.
  * @param {ReturnType<typeof buildIndex>} index - the cue index.
  * @param {string} text - the user's message text.

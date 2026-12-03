@@ -10,11 +10,11 @@ import { apply, resolveConfig } from "../lib/index.js";
 
 function writeDb(path, cards) {
   const db = new DatabaseSync(path);
-  db.exec("CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, start TEXT)");
+  db.exec("CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, start TEXT, familiar_terms TEXT, familiar_classes TEXT)");
   db.exec("CREATE TABLE IF NOT EXISTS familiar_fts_content (id INTEGER PRIMARY KEY, c0, c1)");
   db.exec("DELETE FROM cards; DELETE FROM familiar_fts_content;");
   for (const [id, terms, start] of cards) {
-    db.prepare("INSERT INTO cards VALUES (?, ?)").run(id, start);
+    db.prepare("INSERT INTO cards (id, start, familiar_terms, familiar_classes) VALUES (?, ?, ?, ?)").run(id, start, "[]", "[]");
     db.prepare("INSERT INTO familiar_fts_content (c0, c1) VALUES (?, ?)").run(id, terms);
   }
   db.close();

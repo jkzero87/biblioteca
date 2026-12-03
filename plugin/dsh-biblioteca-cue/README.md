@@ -7,7 +7,7 @@ On the first step of every turn, an `agent/pre-step` hook (the mechanism dsh-rec
 > Biblioteca: tienes notas sobre "<term>" (sesión <id>, <date>). Ábrelas con library_open("<id>") si aplican.
 
 - **Index.** `familiar_fts_content` joined with `cards` from `library.db`, read once at load over a read-only SQLite connection (`node:sqlite`) and again when the file's size, mtime or inode changes. A failed reload keeps the previous index.
-- **Score.** IDF = ln(cards / df) over the index, with tokens split like FTS5 `unicode61`. Tokens shorter than 4 characters, digits and a short stop list never cue. A token cues only at `minIdf` or above. Its card is the newest card holding it, excluding the current session, and a turn names each card at most once.
+- **Score.** IDF = ln(cards / df) over the index, with tokens split like FTS5 `unicode61`. Tokens shorter than 4 characters, digits and a short stop list never cue. A token cues only at `minIdf` or above. Its card is the one whose familiar entries containing it carry the highest weight (commit 3, write 2, any other class 1), ties to the newest card holding it, excluding the current session, and a turn names each card at most once.
 - **Habituation.** A term cued once in a session is not cued again in it. The cued terms are read back from the session log, so a restart keeps them.
 - **In the turn, logged.** The cue is a `user/message` with `source.kind: "biblioteca-cue"`, `form: "notice"` and `cues: [{ term, score, cardId, cardStart }]`. The system prompt is never touched, so the prompt cache stays valid. The model is never called.
 

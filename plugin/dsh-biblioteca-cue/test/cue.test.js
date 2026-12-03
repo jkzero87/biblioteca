@@ -88,3 +88,42 @@ test("cue text and logged source follow the approved format", () => {
   assert.deepEqual(source.cues, [{ term: "gamenative", score: 1.386, cardId: "session-bbbbbbbb-0000", cardStart: "2026-11-07T02:02:26.000Z" }]);
   assert.ok(source.summary.length <= 120);
 });
+
+test("use weight: an older card with a commit entry beats a newer card with a read entry", () => {
+  const rows = [
+    { id: "session-aaaaaaaa-0000", terms: "zebra planja", start: "2026-10-01T00:00:00",
+      familiarTerms: JSON.stringify(["cd ~/zebra && zebra planja && git commit -m zebra"]),
+      familiarClasses: JSON.stringify(["commit"]) },
+    { id: "session-bbbbbbbb-0000", terms: "zebra planja", start: "2026-10-05T00:00:00",
+      familiarTerms: JSON.stringify(["zebra planja"]),
+      familiarClasses: JSON.stringify(["read"]) },
+  ];
+  const cues = selectCues(buildIndex(rows), "zebra", { minIdf: 0, maxCues: 2 });
+  assert.equal(cues[0].cardId, "session-aaaaaaaa-0000");
+});
+
+test("use weight: equal weights fall back to the newest card", () => {
+  const rows = [
+    { id: "session-aaaaaaaa-0000", terms: "quokka ramsom", start: "2026-10-01T00:00:00",
+      familiarTerms: JSON.stringify(["quokka ramsom"]),
+      familiarClasses: JSON.stringify(["write"]) },
+    { id: "session-bbbbbbbb-0000", terms: "quokka ramsom", start: "2026-10-05T00:00:00",
+      familiarTerms: JSON.stringify(["quokka ramsom"]),
+      familiarClasses: JSON.stringify(["write"]) },
+  ];
+  const cues = selectCues(buildIndex(rows), "quokka", { minIdf: 0, maxCues: 2 });
+  assert.equal(cues[0].cardId, "session-bbbbbbbb-0000");
+});
+
+test("use weight: entries missing classes sort as weight 1 and still beat a worse class", () => {
+  const rows = [
+    { id: "session-aaaaaaaa-0000", terms: "walrus bimble", start: "2026-10-05T00:00:00",
+      familiarTerms: JSON.stringify(["walrus bimble"]),
+      familiarClasses: JSON.stringify(["read"]) },
+    { id: "session-bbbbbbbb-0000", terms: "walrus bimble", start: "2026-10-01T00:00:00",
+      familiarTerms: JSON.stringify(["walrus bimble"]),
+      familiarClasses: JSON.stringify(["write"]) },
+  ];
+  const cues = selectCues(buildIndex(rows), "walrus", { minIdf: 0, maxCues: 2 });
+  assert.equal(cues[0].cardId, "session-bbbbbbbb-0000");
+});
