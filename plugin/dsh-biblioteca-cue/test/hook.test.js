@@ -10,11 +10,11 @@ import { apply, resolveConfig } from "../lib/index.js";
 
 function writeDb(path, cards) {
   const db = new DatabaseSync(path);
-  db.exec("CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, start TEXT, familiar_terms TEXT, familiar_classes TEXT)");
+  db.exec("CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, start TEXT, familiar_terms TEXT, familiar_classes TEXT, cwd TEXT)");
   db.exec("CREATE TABLE IF NOT EXISTS familiar_fts_content (id INTEGER PRIMARY KEY, c0, c1)");
   db.exec("DELETE FROM cards; DELETE FROM familiar_fts_content;");
   for (const [id, start, terms, familiar] of cards) {
-    db.prepare("INSERT INTO cards (id, start, familiar_terms, familiar_classes) VALUES (?, ?, ?, ?)")
+    db.prepare("INSERT INTO cards (id, start, familiar_terms, familiar_classes, cwd) VALUES (?, ?, ?, ?, NULL)")
       .run(id, start, JSON.stringify([familiar]), JSON.stringify(["read"]));
     db.prepare("INSERT INTO familiar_fts_content (c0, c1) VALUES (?, ?)").run(id, terms);
   }
@@ -55,7 +55,7 @@ test("hook: appends one logged cue message on step 1, nothing on later steps, th
     const agent = { session: { id: "session-now", snapshotEvents: () => [] } };
     const signal = new AbortController().signal;
 
-    const out = await preStep({ agent, step: 1, signal }, enter([userMessage("arregla imgproxy y gamenative")]));
+    const out = await preStep({ agent, step: 1, signal }, enter([userMessage("arregla imgproxy/convert.rs y gamenative/logcat.log")]));
     assert.equal(out.messages.length, 2);
     const cue = out.messages[1];
     assert.equal(cue.source.kind, "biblioteca-cue");
@@ -70,7 +70,7 @@ test("hook: appends one logged cue message on step 1, nothing on later steps, th
     assert.equal(again.messages.length, 1);
 
     writeDb(db, [["session-d", "2026-11-18T19:00:00", "pytest jira", "/home/jkzero/pytest/run.py"], ["session-e", "2026-11-18T19:00:00", "ls", "/home/jkzero/ls.txt"], ["session-f", "2026-11-18T19:00:00", "ls", "/home/jkzero/ls2.txt"]]);
-    const reloaded = await preStep({ agent, step: 1, signal }, enter([userMessage("pytest")]));
+    const reloaded = await preStep({ agent, step: 1, signal }, enter([userMessage("pytest.ini")]));
     assert.equal(reloaded.messages[1].source.cues[0].cardId, "session-d");
     assert.ok(logs.some((l) => l.includes("index reloaded")));
   } finally {
