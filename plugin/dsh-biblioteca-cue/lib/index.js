@@ -8,12 +8,14 @@
  * SQLite connection. A term cued once in a session is not cued again in it (habituation, rebuilt from the log).
  */
 import { statSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { buildIndex, cueSource, cueText, habituatedTerms, selectCues, userText } from "./cue.js";
 
 const name = "biblioteca-cue";
+const inject = ["workingDirectory"];
 
 /**
  * Validate the plugin config; misconfiguration fails at load.
@@ -39,13 +41,13 @@ export function resolveConfig(config) {
 /**
  * Read every card's familiarity terms, start and familiar class lists from library.db over a read-only connection.
  * @param {string} dbPath - absolute path to library.db.
- * @returns {{id: string, terms: string, start: string | null, familiarTerms: string, familiarClasses: string}[]} one row per card.
+ * @returns {{id: string, terms: string, start: string | null, familiarTerms: string, familiarClasses: string, cwd: string | null}[]} one row per card.
  */
 export function readRows(dbPath) {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     return db.prepare(
-      "SELECT f.c0 AS id, f.c1 AS terms, c.start AS start, c.familiar_terms AS familiarTerms, c.familiar_classes AS familiarClasses "
+      "SELECT f.c0 AS id, f.c1 AS terms, c.start AS start, c.familiar_terms AS familiarTerms, c.familiar_classes AS familiarClasses, c.cwd AS cwd "
       + "FROM familiar_fts_content f JOIN cards c ON c.id = f.c0",
     ).all();
   } finally {
@@ -94,12 +96,22 @@ function apply(ctx, config) {
     if (decision.kind === "reject" || signal.aborted || step !== 1) return decision;
     const text = userText(decision.messages);
     if (text === "") return decision;
+    let workspace;
+    try {
+      workspace = ctx.workingDirectory?.get?.(agent.session) || undefined;
+    } catch {
+      workspace = undefined;
+    }
     const cues = selectCues(currentIndex(), text, {
       minIdf: options.minIdf,
       maxCues: options.maxCuesPerTurn,
       habituated: habituatedTerms(agent.session.snapshotEvents()),
       excludeId: agent.session.id,
       nowMs: Date.now(),
+      pathsOnly: true,
+      folderWords: true,
+      workspace,
+      home: homedir(),
     });
     if (cues.length === 0) return decision;
     ctx.logger.info(`biblioteca-cue: ${agent.session.id} ${cues.map((c) => `${c.term}=${c.score.toFixed(2)}@${c.cardId}`).join(" ")}`);
@@ -107,4 +119,4 @@ function apply(ctx, config) {
   });
 }
 
-export { name, apply };
+export { name, inject, apply };

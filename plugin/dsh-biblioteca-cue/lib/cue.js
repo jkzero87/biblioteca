@@ -87,22 +87,33 @@ function familiarEntries(row) {
 
 /**
  * Build the in-memory cue index.
- * @param {{id: string, terms?: string, start: string | null, familiarTerms?: string, familiarClasses?: string}[]} rows -
+ * @param {{id: string, terms?: string, start: string | null, cwd?: string, familiarTerms?: string, familiarClasses?: string}[]} rows -
  *   one row per library card: the session id, its familiar_fts terms_text (ignored), the card start (ISO, UTC without a zone,
- *   as the library stores it), and the card's familiar term/class JSON lists (optional). The row's index terms come from
+ *   as the library stores it), the card's familiar term/class JSON lists (optional), and the card's working directory (optional). The row's index terms come from
  *   the familiar entries that are file paths (see {@link isPathEntry}), rebuilt as the space-joined kept entries, so a
  *   command or prose entry never contributes tokens.
- * @returns {{n: number, df: Map<string, number>, cards: Map<string, {id: string, startMs: number, weight: number}[]>}}
- *   the card count, per-token document frequency, and per-token cards ranked by weight (commit 3, write 2, other 1,
- *   max over the card's path entries containing the token), then newest first.
+ * @returns {{n: number, df: Map<string, number>, cards: Map<string, {id: string, startMs: number, weight: number, cwd: string | null}[]>, folders: Set<string>}}
+ *   the card count, per-token document frequency, per-token cards ranked by weight (commit 3, write 2, other 1,
+ *   max over the card's path entries containing the token), then newest first, and the set of folder-name tokens
+ *   collected from the path segments of every kept entry (never the file name), for the `folderWords` option of
+ *   {@link selectCues}.
  */
 export function buildIndex(rows) {
   const df = new Map();
   const cards = new Map();
+  const folders = new Set();
   for (const row of rows) {
     const startMs = row.start ? Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(row.start) ? row.start : `${row.start}Z`) : 0;
+    const cwd = typeof row.cwd === "string" && row.cwd !== "" ? row.cwd : null;
     const entries = familiarEntries(row).filter((e) => isPathEntry(e.text));
     const termsText = entries.map((e) => e.text).join(" ");
+    // Folder-name tokens: the path segments of every kept entry, except the file name (the last segment). A plain word
+    // that is a folder name in some stored path is a candidate cue; a file name is not.
+    for (const e of entries) {
+      for (const segment of e.text.split("/").slice(0, -1)) {
+        for (const token of tokenize(segment)) if (eligible(token)) folders.add(token);
+      }
+    }
     const tokenWeight = new Map();
     for (const e of entries) {
       for (const token of new Set(tokenize(e.text))) {
@@ -113,12 +124,12 @@ export function buildIndex(rows) {
       df.set(token, (df.get(token) ?? 0) + 1);
       const weight = tokenWeight.get(token) ?? 1;
       const list = cards.get(token);
-      if (list) list.push({ id: row.id, startMs, weight });
-      else cards.set(token, [{ id: row.id, startMs, weight }]);
+      if (list) list.push({ id: row.id, startMs, weight, cwd });
+      else cards.set(token, [{ id: row.id, startMs, weight, cwd }]);
     }
   }
   for (const list of cards.values()) list.sort((a, b) => b.weight - a.weight || b.startMs - a.startMs || (a.id < b.id ? -1 : 1));
-  return { n: rows.length, df, cards };
+  return { n: rows.length, df, cards, folders };
 }
 
 /**
@@ -133,24 +144,82 @@ export function idf(index, token) {
 }
 
 /**
+ * Extract path-like words from a message: words containing "/" or ending in a file extension (letters plus up to 4
+ * more chars), with leading quotes/brackets stripped, trailing punctuation stripped, URLs dropped, and a leading "~/"
+ * expanded against `home` when it is given. Words like "3.14" are kept only if they contain a "/" — the extension
+ * test requires a letter after the dot, so version-like numbers are dropped.
+ * @param {string} text - the user's message text.
+ * @param {string} [home] - the user's home directory, used to expand "~/..." words.
+ * @returns {string[]} the path-like words, in order.
+ */
+export function pathWords(text, home) {
+  const out = [];
+  for (const raw of String(text).split(/\s+/)) {
+    const word = raw.replace(/^[`'"([{<]+/, "").replace(/[`'")\]}>,;:.!?]+$/, "");
+    if (word === "") continue;
+    const looksLikePath = word.includes("/") || /\.[A-Za-z][A-Za-z0-9]{0,4}$/.test(word);
+    if (!looksLikePath || /^[a-z]+:\/\//i.test(word)) continue;
+    out.push(home && word.startsWith("~/") ? `${home.replace(/\/+$/, "")}/${word.slice(2)}` : word);
+  }
+  return out;
+}
+
+/**
+ * Whether `path` is `dir` or inside it (`dir` must come first in a path segment boundary).
+ * @param {string} path - an absolute or relative path.
+ * @param {string} dir - a directory path.
+ * @returns {boolean} true if `path` equals `dir` or starts with `dir` at a path-segment boundary.
+ */
+function within(path, dir) {
+  return path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+}
+
+/**
  * Choose the cues for one user message.
  * Every distinct eligible token whose IDF reaches `minIdf` and that is not habituated is a candidate; its card is
  * the card whose familiar entries containing it reach the highest weight (commit 3, write 2, any other class 1),
  * ties to the newest card, other than `excludeId` and started before `nowMs`. Candidates are ranked by IDF
- * (ties: newer card, then token), and at most `maxCues` are returned, one per card.
+ * (ties: newer card, then token), and at most `maxCues` are returned, one per card. When `workspace` is set,
+ * cards outside the workspace are out of scope even if a token matches; naming the other repo's path explicitly
+ * (absolute or ~) puts its card back in scope.
  * @param {ReturnType<typeof buildIndex>} index - the cue index.
  * @param {string} text - the user's message text.
- * @param {{minIdf: number, maxCues: number, habituated?: Set<string>, excludeId?: string, nowMs?: number}} options -
+ * @param {{minIdf: number, maxCues: number, habituated?: Set<string>, excludeId?: string, nowMs?: number, pathsOnly?: boolean, folderWords?: boolean, workspace?: string, home?: string}} options -
  *   threshold, per-turn cap, terms already cued in this session, the current session id, and the message time.
+ *   When `pathsOnly` is set, only path-like words from the message (see {@link pathWords}) yield candidate tokens,
+ *   so plain words never cue. When `folderWords` is set (and `pathsOnly` is on), a plain word that is a folder
+ *   name in some stored path (see the index's `folders` set) also cues, but the file name never does. When `workspace` is set, only cards whose cwd is the workspace (or a subfolder of it) —
+ *   or whose own path word lies inside the card's cwd — are in scope: naming the other repo's path explicitly lets
+ *   its card in. `home` expands leading "~/" words.
  * @returns {{term: string, score: number, cardId: string, cardStartMs: number}[]} the cues, best first.
  */
-export function selectCues(index, text, { minIdf, maxCues, habituated = new Set(), excludeId, nowMs = Infinity }) {
+export function selectCues(index, text, { minIdf, maxCues, habituated = new Set(), excludeId, nowMs = Infinity, pathsOnly = false, folderWords = false, workspace, home }) {
+  const mentioned = new Map();
+  if (pathsOnly) {
+    for (const word of pathWords(text, home)) {
+      for (const token of new Set(tokenize(word).filter(eligible))) {
+        if (!mentioned.has(token)) mentioned.set(token, []);
+        if (word.startsWith("/")) mentioned.get(token).push(word);
+      }
+    }
+    // Folder words: a plain word that is the name of a folder in some stored path also cues (it is a candidate,
+    // not a path, so no path segment is attached). File names never reach here: they are never in index.folders.
+    if (folderWords) {
+      for (const token of new Set(tokenize(text).filter(eligible))) {
+        if (!mentioned.has(token) && index.folders?.has(token)) mentioned.set(token, []);
+      }
+    }
+  } else {
+    for (const token of new Set(tokenize(text).filter(eligible))) mentioned.set(token, []);
+  }
+  const inScope = (card, paths) => !workspace
+    || (card.cwd !== null && (within(card.cwd, workspace) || paths.some((p) => within(p, card.cwd))));
   const candidates = [];
-  for (const token of new Set(tokenize(text).filter(eligible))) {
+  for (const [token, paths] of mentioned) {
     if (habituated.has(token)) continue;
     const score = idf(index, token);
     if (score < minIdf) continue;
-    const card = (index.cards.get(token) ?? []).find((c) => c.id !== excludeId && c.startMs < nowMs);
+    const card = (index.cards.get(token) ?? []).find((c) => c.id !== excludeId && c.startMs < nowMs && inScope(c, paths));
     if (card) candidates.push({ term: token, score, cardId: card.id, cardStartMs: card.startMs });
   }
   candidates.sort((a, b) => b.score - a.score || b.cardStartMs - a.cardStartMs || (a.term < b.term ? -1 : 1));
