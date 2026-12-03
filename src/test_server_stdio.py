@@ -504,7 +504,8 @@ def test_readonly_mode_leaves_files_and_counters_unchanged(tmp_path):
 
 def test_non_readonly_mode_still_increments_access_count(tmp_path):
     """Without BIBLIOTECA_READONLY, library_search increments access_count
-    for the returned [card] hits, as before."""
+    for the returned [card] hits, as before.
+    New sessions may be indexed during the run, so only cards that existed before are compared."""
     db = _readonly_shadow_tree(tmp_path)
     counts_before = _card_access_counts(db)
 
@@ -515,6 +516,7 @@ def test_non_readonly_mode_still_increments_access_count(tmp_path):
     assert search_res.get("isError") is False, replies[0]
 
     counts_after = _card_access_counts(db)
-    assert counts_after.keys() == counts_before.keys()
-    assert sum(counts_after.values()) > sum(counts_before.values()), (
-        "access_count did not increase: %s -> %s" % (counts_before, counts_after))
+    assert set(counts_before) <= set(counts_after), "cards disappeared"
+    before = sum(counts_before.values())
+    after = sum(counts_after[k] for k in counts_before)
+    assert after > before, "access_count did not increase: %s -> %s" % (before, after)
