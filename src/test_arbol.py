@@ -505,6 +505,132 @@ class CheapCalibrationTest(unittest.TestCase):
         self.assertEqual(tnt_cheap.level2("universidad"), "universidad")
 
 
+def _stub_vector(cid):
+    """A deterministic unit vector for stubbed embeddings (384 dims, like the tree's centroids)."""
+    import numpy as np
+    import zlib
+    rng = np.random.default_rng(zlib.crc32(cid.encode()))
+    v = rng.standard_normal(384).astype("float32")
+    return v / float(np.linalg.norm(v))
+
+
+def _stub_signals(row, home, folders):
+    """No fixed projects, no veto, a real-length message: the card follows the normal classify path."""
+    v6 = {"fixed": [], "hints": [], "used_git": False, "writes": [], "reads": [], "empty": False,
+          "content_words": 100}
+    ficha = {"texts": ["hola"], "projects_touched": {}, "wrote_in_project": [], "used_git": False}
+    return v6, ficha, ["hola"]
+
+
+def _stub_ficha(ficha_signals, group_size, projects, log):
+    return {"signals": {"rutas_de_proyecto_tocadas": {}, "escribio_en_carpeta_de_proyecto": [],
+                        "uso_git": False, "tamano_grupo_de_duplicados": group_size},
+            "model": "stub", "created_at": "2026-01-01T00:00:00+00:00",
+            "ficha": {"tema": "tarjeta de prueba", "proyecto": "ninguno", "que_se_hizo": "nada",
+                      "entidades": [], "tipo": "trabajo", "confianza": 1.0},
+            "source": "llm", "attempts": 1}
+
+
+def _stub_embed(rows):
+    return {r["id"]: _stub_vector(r["id"]) for r in rows}
+
+
+def _stub_classify_ok(ficha, hints, allowed, desc, log):
+    return allowed[0], "llm"
+
+
+def _stub_classify_fail(ficha, hints, allowed, desc, log):
+    return None, "stub: el modelo no eligió hoja"
+
+
+@unittest.skipUnless(os.path.exists(REAL_DB), "needs library.db")
+class ArbolUpdateTest(unittest.TestCase):
+    """arbol_update on a copy of the real db, with the model stages stubbed: no server, no embedding model.
+
+    Unlinked cards get linked to existing leaves (never a new node) and a second run is a no-op.
+    """
+
+    def setUp(self):
+        import arbol_update  # noqa: F401  (import here: pulls tnt modules, keeps collection cheap)
+        self.arbol_update = arbol_update
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.copy = os.path.join(d, "library.db")
+        src = sqlite3.connect("file:%s?mode=ro" % REAL_DB, uri=True)
+        dst = sqlite3.connect(self.copy)
+        src.backup(dst)
+        src.close()
+        dst.close()
+        self.con = sqlite3.connect(self.copy, isolation_level=None)
+        self.addCleanup(self.con.close)
+        self.args = ["--db", self.copy, "--dir", d, "--config", os.path.join(ROOT, "config")]
+
+    def unlink_two_cards(self):
+        """Simulate two freshly arrived cards: linked canonical cards removed from card_node/embedding/summary."""
+        rows = self.con.execute(
+            "SELECT cn.card_id FROM card_node cn"
+            " JOIN (SELECT node_id FROM card_node GROUP BY node_id HAVING COUNT(*) >= 2) t"
+            "   ON t.node_id = cn.node_id"
+            " WHERE cn.card_id NOT IN (SELECT card_id FROM card_merge)"
+            "   AND cn.card_id NOT IN (SELECT canonical_id FROM card_merge)"
+            " ORDER BY cn.card_id LIMIT 2").fetchall()
+        self.assertEqual(len(rows), 2, "the real db needs two unlinkable canonical cards")
+        ids = [r[0] for r in rows]
+        for cid in ids:
+            self.con.execute("DELETE FROM card_node WHERE card_id = ?", (cid,))
+            self.con.execute("DELETE FROM card_embedding WHERE card_id = ?", (cid,))
+            self.con.execute("DELETE FROM session_summary WHERE card_id = ?", (cid,))
+        return ids
+
+    def nodes_snapshot(self):
+        return self.con.execute("SELECT id, parent_id, slug, depth FROM nodes ORDER BY id").fetchall()
+
+    def counts(self):
+        return {t: self.con.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0]
+                for t in ("nodes", "card_node", "card_merge", "card_embedding", "session_summary")}
+
+    def run_update(self, classify):
+        from unittest import mock
+        with mock.patch.multiple(self.arbol_update, card_signals=_stub_signals, embed_cards=_stub_embed,
+                                 summarize_card=_stub_ficha, classify_card=classify):
+            return self.arbol_update.main(self.args)
+
+    def test_unlinked_cards_join_existing_leaves_and_second_run_is_a_no_op(self):
+        before_nodes, before_counts = self.nodes_snapshot(), self.counts()
+        ids = self.unlink_two_cards()
+        self.assertEqual(self.run_update(_stub_classify_ok), 0)
+        for cid in ids:
+            node_id = self.con.execute("SELECT node_id FROM card_node WHERE card_id = ?", (cid,)).fetchone()
+            self.assertIsNotNone(node_id, "%s was not linked" % cid)
+            children = self.con.execute("SELECT COUNT(*) FROM nodes WHERE parent_id = ?", node_id).fetchone()[0]
+            self.assertEqual(children, 0, "the card must sit on a leaf")
+            self.assertEqual(self.con.execute("SELECT COUNT(*) FROM session_summary WHERE card_id = ?",
+                                              (cid,)).fetchone()[0], 1)
+            self.assertEqual(self.con.execute("SELECT COUNT(*) FROM card_embedding WHERE card_id = ?",
+                                              (cid,)).fetchone()[0], 1)
+        self.assertEqual(self.nodes_snapshot(), before_nodes, "no node may be created, renamed or moved")
+        self.assertEqual(self.counts(), before_counts)
+        self.assertEqual(arbol_store.integrity(self.con), [])
+        after_counts = self.counts()
+        self.assertEqual(self.run_update(_stub_classify_ok), 0, "the second run must be a no-op")
+        self.assertEqual(self.counts(), after_counts)
+
+    def test_classifier_failure_falls_back_to_the_nearest_leaf_with_review(self):
+        ids = self.unlink_two_cards()
+        before_nodes = self.nodes_snapshot()
+        self.assertEqual(self.run_update(_stub_classify_fail), 0)
+        for cid in ids:
+            row = self.con.execute("SELECT cn.node_id, cn.assign_source FROM card_node cn"
+                                   " WHERE cn.card_id = ?", (cid,)).fetchone()
+            self.assertIsNotNone(row, "%s was not linked" % cid)
+            self.assertTrue(row[1].endswith(":nearest"), row[1])
+            review = self.con.execute("SELECT reason FROM card_update_review WHERE card_id = ?", (cid,)).fetchone()
+            self.assertIsNotNone(review)
+            self.assertIn("stub", review[0])
+        self.assertEqual(self.nodes_snapshot(), before_nodes)
+        self.assertEqual(arbol_store.integrity(self.con), [])
+
+
 class StoredTreeTest(unittest.TestCase):
     def test_built_tree_stores_cleanly_on_a_copy(self):
         d = tempfile.mkdtemp()
