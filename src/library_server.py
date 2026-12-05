@@ -21,6 +21,7 @@ Wiring:
 """
 import collections
 import datetime
+import difflib
 import json
 import math
 import os
@@ -152,6 +153,29 @@ TOOLS = [
                 },
             },
             "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "library_browse",
+        "description": (
+            "Browse the session tree. No node: top-level nodes (name, cards, "
+            "children). node=name or path: its children, or a leaf's cards "
+            "(id, date, summary; ready for library_open). Unknown node: "
+            "closest names."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {
+                    "type": "string",
+                    "description": (
+                        "Node name, alias or path (e.g. 'ia-local' or "
+                        "'ia-local/biblioteca'). Omit for top-level."
+                    ),
+                },
+            },
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -773,6 +797,190 @@ def library_open(db, sid, query, cache, from_seq=None, at=None):
     return _serve(sid, "\n".join(out) + "\n")
 
 
+# ---------------------------------------------------------------- browse
+
+BROWSE_MAX_LINES = 40       # output cap per call, header and trailer included
+BROWSE_SUMMARY_CHARS = 120  # title/summary cap per card line
+BROWSE_CLOSEST = 5          # closest names offered for an unknown node
+
+
+def _browse_tree(con):
+    """Load the stored tree: (nodes, children, cards_by_node, below).
+
+    nodes: id -> {parent, slug, title, aliases, depth, path}; children:
+    id -> child ids sorted by slug; cards_by_node: id -> card ids placed
+    on the node (card_node + card_merge); below: id -> cards in the node's
+    subtree (own + all descendants). None when the tree tables are missing.
+    """
+    try:
+        rows = con.execute(
+            "SELECT id, parent_id, slug, title, aliases, depth FROM nodes").fetchall()
+        linked = con.execute(
+            "SELECT card_id, node_id FROM card_node").fetchall()
+        merged = con.execute(
+            "SELECT card_id, node_id FROM card_merge").fetchall()
+    except sqlite3.OperationalError:
+        return None
+    nodes = {}
+    for nid, pid, slug, title, aliases, depth in rows:
+        try:
+            als = json.loads(aliases) if aliases else []
+        except ValueError:
+            als = []
+        nodes[nid] = {"parent": pid, "slug": slug, "title": title,
+                      "aliases": als, "depth": depth, "path": slug}
+    for nid in sorted(nodes, key=lambda i: (nodes[i]["depth"], i)):
+        n = nodes[nid]
+        if n["parent"] is not None:
+            n["path"] = nodes[n["parent"]]["path"] + "/" + n["slug"]
+    children = collections.defaultdict(list)
+    for nid, n in nodes.items():
+        if n["parent"] is not None:
+            children[n["parent"]].append(nid)
+    for lst in children.values():
+        lst.sort(key=lambda i: nodes[i]["slug"])
+    cards_by_node = collections.defaultdict(list)
+    for cid, nid in linked + merged:
+        cards_by_node[nid].append(cid)
+    below = {nid: len(cards_by_node.get(nid, ())) for nid in nodes}
+    for nid in sorted(nodes, key=lambda i: -nodes[i]["depth"]):
+        p = nodes[nid]["parent"]
+        if p is not None:
+            below[p] += below[nid]
+    return nodes, children, cards_by_node, below
+
+
+def _node_matches(n, word):
+    low = word.strip().lower()
+    return (low == n["slug"] or low == n["title"].lower()
+            or any(low == a.lower() for a in n["aliases"]))
+
+
+def _resolve_node(nodes, children, arg):
+    """(node_id, message). message is set when arg is ambiguous or a path
+    segment does not resolve; (None, None) means the name is unknown."""
+    segs = [s for s in arg.split("/") if s]
+    if not segs:
+        return None, "empty node"
+    root = next((i for i, n in nodes.items() if n["parent"] is None), None)
+    if root is None:
+        return None, "no root node in the stored tree"
+    if len(segs) > 1 or "/" in arg:
+        cur = root
+        for seg in segs:
+            match = [c for c in children.get(cur, ())
+                     if _node_matches(nodes[c], seg)]
+            if not match:
+                return None, "no node '%s' under %s" % (seg, nodes[cur]["path"])
+            if len(match) > 1:
+                return None, "ambiguous '%s': %s (give the full path)" % (
+                    seg, ", ".join(nodes[c]["path"] for c in match))
+            cur = match[0]
+        return cur, None
+    match = [i for i, n in nodes.items() if _node_matches(n, arg)]
+    if not match:
+        return None, None
+    if len(match) > 1:
+        return None, "ambiguous '%s': %s (give the full path)" % (
+            arg, ", ".join(nodes[i]["path"]
+                           for i in sorted(match, key=lambda i: nodes[i]["path"])))
+    return match[0], None
+
+
+def _closest_nodes(nodes, arg):
+    """k node titles by simple string similarity (SequenceMatcher ratio)
+    against slug, title and aliases; best ratio per node."""
+    low = arg.strip().lower()
+    scored = []
+    for nid, n in nodes.items():
+        cands = [n["slug"], n["title"]] + list(n["aliases"])
+        best = max(difflib.SequenceMatcher(None, low, c.lower()).ratio()
+                   for c in cands)
+        scored.append((-best, n["path"], nid))
+    scored.sort()
+    return [nodes[nid]["title"] for _b, _p, nid in scored[:BROWSE_CLOSEST]]
+
+
+def _browse_card_info(con, card_ids):
+    """card_id -> [start, title/summary] for the listed cards; summary is
+    session_summary tema + que_se_hizo, falling back to first_message."""
+    info = {}
+    if not card_ids:
+        return info
+    q = ",".join("?" * len(card_ids))
+    for cid, start, fm in con.execute(
+            "SELECT id, start, first_message FROM cards WHERE id IN (%s)" % q,
+            card_ids):
+        info[cid] = [start or "", fm or ""]
+    for cid, tema, hizo in con.execute(
+            "SELECT card_id, tema, que_se_hizo FROM session_summary "
+            "WHERE card_id IN (%s)" % q, card_ids):
+        if cid in info:
+            info[cid][1] = tema if not hizo else "%s — %s" % (tema, hizo)
+    return info
+
+
+def _browse_child_line(nodes, children, below, nid):
+    n = nodes[nid]
+    return "- %s [%s] — %d cards, %d children" % (
+        n["title"], n["slug"], below[nid], len(children.get(nid, ())))
+
+
+def library_browse(db, node):
+    """Browse the stored session tree. Read-only: pure SELECTs, never
+    writes access counters, never triggers a refresh."""
+    con = db.con()
+    tree = _browse_tree(con)
+    if tree is None:
+        return tool_error("no stored tree (nodes table missing)")
+    nodes, children, cards_by_node, below = tree
+    if node is None:
+        root = next((i for i, n in nodes.items() if n["parent"] is None), None)
+        if root is None:
+            return tool_error("no root node in the stored tree")
+        kids = children.get(root, ())
+        header = "Top-level nodes under %s (%d):" % (nodes[root]["title"], len(kids))
+        listing = [_browse_child_line(nodes, children, below, c) for c in kids]
+    else:
+        if not node.strip():
+            return tool_error("empty node")
+        nid, msg = _resolve_node(nodes, children, node)
+        if nid is None:
+            if msg is not None:
+                return tool_ok(msg)
+            return tool_ok(
+                "unknown node: %r\nclosest: %s\n"
+                "call library_browse() with no node to list top-level nodes"
+                % (node, ", ".join(_closest_nodes(nodes, node))))
+        n = nodes[nid]
+        kids = children.get(nid, ())
+        if kids:
+            header = "%s (%s) — %d cards below, %d children:" % (
+                n["title"], n["path"], below[nid], len(kids))
+            listing = [_browse_child_line(nodes, children, below, c) for c in kids]
+        else:
+            cards = cards_by_node.get(nid, ())
+            info = _browse_card_info(con, cards)
+            cards = sorted(cards, key=lambda c: (info[c][0] == "", info[c][0], c))
+            header = "%s (%s) — leaf, %d cards:" % (
+                n["title"], n["path"], len(cards))
+            listing = ["%s  %s  %s" % (
+                c, info[c][0][:10] or "-",
+                # clip(x, n-1): the ellipsis keeps the total at <= n chars
+                clip(info[c][1] or "(sin resumen)", BROWSE_SUMMARY_CHARS - 1))
+                for c in cards]
+    room = BROWSE_MAX_LINES - 1  # the header takes one line
+    shown = listing[:room]
+    hidden = len(listing) - len(shown)
+    if hidden:  # keep room for the trailer within the cap
+        shown = listing[:room - 1]
+        hidden = len(listing) - len(shown)
+    out = [header] + shown
+    if hidden:
+        out.append("(%d hidden, %d-line cap)" % (hidden, BROWSE_MAX_LINES))
+    return tool_ok("\n".join(out))
+
+
 # ---------------------------------------------------------------- dispatch
 
 def tool_ok(text):
@@ -840,6 +1048,14 @@ def dispatch(method, params, db, cache):
                 return library_open(db, sid, query, cache, from_seq=from_seq, at=at)
             except Exception as exc:
                 return tool_error("library_open failed: %s" % exc)
+        if name == "library_browse":
+            node = args.get("node")
+            if node is not None and not isinstance(node, str):
+                return tool_error("library_browse 'node' must be a string")
+            try:
+                return library_browse(db, node)
+            except Exception as exc:
+                return tool_error("library_browse failed: %s" % exc)
         return tool_error("unknown tool: %s" % name)
     return None  # unknown request
 

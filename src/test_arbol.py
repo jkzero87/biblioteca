@@ -20,7 +20,7 @@ import arbol_store  # noqa: E402
 
 ROOT = os.path.dirname(HERE)
 REAL_DB = os.path.join(os.path.expanduser("~"), "biblioteca", "data", "library.db")
-TREE = os.path.join(ROOT, "data", "arbol", "tree_v2.json")
+TREE = os.path.join(ROOT, "data", "arbol", "tree_v6.json")
 
 
 def fresh_db(path, cards=("c1", "c2", "c3")):
@@ -406,7 +406,7 @@ class TaxonomyConstraintTest(unittest.TestCase):
                                                   self.fixed), [])
 
 
-@unittest.skipUnless(os.path.exists(TREE) and os.path.exists(REAL_DB), "needs data/arbol/tree_v2.json and library.db")
+@unittest.skipUnless(os.path.exists(TREE) and os.path.exists(REAL_DB), "needs data/arbol/tree_v6.json and library.db")
 class PathSignalTest(unittest.TestCase):
     """v6: writes inside a project folder fix the project; reads hint; listing commands do not count."""
 

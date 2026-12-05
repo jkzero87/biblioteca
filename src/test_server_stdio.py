@@ -147,7 +147,7 @@ def main():
         msg, ms = call("tools/list", mid=2)
         show("(c) tools/list", msg, ms)
         names = [t["name"] for t in msg["result"]["tools"]]
-        assert names == ["library_search", "library_open"], names
+        assert names == ["library_search", "library_open", "library_browse"], names
         for t in msg["result"]["tools"]:
             assert len(t["description"]) <= 200
         print("  OK: %s, descriptions <= 200 chars" % names)
