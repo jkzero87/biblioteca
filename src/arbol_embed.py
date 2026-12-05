@@ -8,7 +8,9 @@ because a card has no separate title or summary: first_message (the user's reque
 Vectors are L2-normalized, so a dot product is the cosine similarity.
 
 Needs numpy and sentence-transformers (phase 1 used ~/jira-rag/.venv). The model is cached in ~/.cache/huggingface.
-Usage: arbol_embed.py [--db PATH] [--out DIR]
+With --limit N only the N most recent cards by session end time (end DESC, id DESC as tiebreak) are embedded,
+so downstream stages process the sample; the default embeds all cards.
+Usage: arbol_embed.py [--db PATH] [--out DIR] [--limit N]
 """
 import argparse
 import json
@@ -43,13 +45,21 @@ def card_text(row):
     return " | ".join(parts)
 
 
-def read_cards(db_path):
-    """Cards ordered by id, from a read-only connection."""
+def read_cards(db_path, limit=None):
+    """Cards from a read-only connection.
+
+    Without limit: all cards ordered by id. With limit: the `limit` most recent cards by session
+    end time (end DESC, id DESC as tiebreak; NULL end sorts last).
+    """
     con = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
     con.row_factory = sqlite3.Row
     try:
+        if limit is None:
+            return con.execute(
+                "SELECT id, first_message, files, commit_hashes, project FROM cards ORDER BY id").fetchall()
         return con.execute(
-            "SELECT id, first_message, files, commit_hashes, project FROM cards ORDER BY id").fetchall()
+            "SELECT id, first_message, files, commit_hashes, project FROM cards"
+            " ORDER BY end DESC, id DESC LIMIT ?", (limit,)).fetchall()
     finally:
         con.close()
 
@@ -69,12 +79,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=os.path.join(ROOT, "data", "library.db"))
     ap.add_argument("--out", default=os.path.join(ROOT, "data", "arbol"))
+    ap.add_argument("--limit", type=int, default=None,
+                    help="embed only the N most recent cards by session end time (deterministic sample)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     t0 = time.monotonic()
     import numpy as np
     from sentence_transformers import SentenceTransformer
-    rows = read_cards(args.db)
+    rows = read_cards(args.db, args.limit)
     texts = [card_text(r) for r in rows]
     t_load0 = time.monotonic()
     model = SentenceTransformer(MODEL, device="cpu")
