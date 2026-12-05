@@ -321,6 +321,12 @@ def run(con, args):
     if not new_cards:
         print(json.dumps({"new_cards": 0, "status": "nada que hacer"}))
         return 0
+    pending = len(new_cards)
+    if args.limit > 0 and pending > args.limit:
+        print("AVISO: %d tarjetas pendientes; límite %d - se enlazarán %d, "
+              "se recomienda una reconstrucción completa"
+              % (pending, args.limit, args.limit))
+        new_cards = new_cards[:args.limit]
     print("%d cards sin enlazar; se actualizarán una por una" % len(new_cards))
 
     tree_model, tree_rev = con.execute(
@@ -409,7 +415,8 @@ def run(con, args):
                    for r in con.execute("SELECT card_id, vector FROM card_embedding")}
         sync_artifacts(tree_path, updates, vec_all, {row["id"]: card_text(row) for row in new_cards})
     problems = arbol_store.integrity(con)
-    stats = {"new_cards": len(new_cards), "linked": len(updates), "needs_review": reviews, "warnings": warnings,
+    stats = {"new_cards": len(new_cards), "linked": len(updates), "pending": pending,
+             "needs_review": reviews, "warnings": warnings,
              "baseline": baseline_src, "integrity_problems": problems,
              "llm": {k: log.get(k, 0) for k in ("requests", "prompt_tokens", "completion_tokens", "retries")}}
     print(json.dumps(stats, ensure_ascii=False))
@@ -421,9 +428,16 @@ def main(argv=None):
     ap.add_argument("--db", default=os.path.join(ROOT, "data", "library.db"))
     ap.add_argument("--dir", default=os.path.join(ROOT, "data", "arbol"))
     ap.add_argument("--config", default=os.path.join(ROOT, "config"))
+    ap.add_argument("--limit", type=int, default=0,
+                    help="enlaza a lo más N tarjetas nuevas por ejecución (0 = todas); "
+                         "el servidor de la biblioteca usa 20 en cada arranque")
     args = ap.parse_args(argv)
     con = sqlite3.connect(args.db, isolation_level=None)
     con.row_factory = sqlite3.Row
+    # The MCP server reads and writes the same db while this runs (its own
+    # transactions are one card each and short); wait instead of failing
+    # with "database is locked".
+    con.execute("PRAGMA busy_timeout=30000")
     try:
         return run(con, args)
     finally:

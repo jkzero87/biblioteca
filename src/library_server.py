@@ -18,6 +18,10 @@ Wiring:
   (no refresh, no access counters, no status file; the db is opened read-only).
 - the db is opened once and reopened before each call when its mtime or
   inode changed (atomic replace by the sleep job is picked up).
+- after the startup refresh, src/arbol_update.py runs in a background
+  daemon thread (subprocess with .venv's python): at most 20 cards per
+  start, one update at a time (lock file data/arbol_update.lock, a second
+  start skips), any failure is one log line and never touches the server.
 """
 import collections
 import datetime
@@ -29,6 +33,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 import extract
@@ -43,8 +48,23 @@ DB_PATH = os.path.join(ROOT, "data", "library.db")
 CHAR_RATIO_PATH = os.path.join(ROOT, "data", "char_ratio.json")
 CHAR_RATIO_FALLBACK = 2.5
 # Read-only mode (task 5): BIBLIOTECA_READONLY=1 -> no refresh, no access
-# counters, no status file; the db is opened read-only.
+# counters, no status file; the db is opened read-only. The startup arbol
+# update is skipped entirely in read-only mode (it would write).
 READONLY = os.environ.get("BIBLIOTECA_READONLY") == "1"
+
+# Startup arbol_update: after the startup refresh, a daemon thread runs
+# src/arbol_update.py as a subprocess (.venv's python) so the server never
+# waits for it. At most ARBOL_UPDATE_MAX_CARDS cards per start; when more
+# are pending, the run processes the cap and one log line recommends a
+# full rebuild. Only one update runs at a time: the thread takes the lock
+# file data/arbol_update.lock (pid inside); a second start while a live
+# process holds it skips, it never queues. A lock left by a dead pid is
+# reclaimed. Every outcome (skip, no-op, done, Basalt down, timeout) ends
+# in log lines and never crashes or blocks the server; the cards stay
+# pending for the next start.
+ARBOL_UPDATE_MAX_CARDS = 20
+ARBOL_UPDATE_TIMEOUT_S = 3600  # generous: ~7 s/card x cap + embeddings
+ARBOL_UPDATE_LOCK = os.path.join(ROOT, "data", "arbol_update.lock")
 
 # Token budget, measured in Phase 4 step 3 against llama-server /tokenize
 # (5 real Phase 3 queries): worst open 7788 chars / 2793 tokens.
@@ -213,7 +233,11 @@ class Db:
             if self._con is not None:
                 self._con.close()
             self._con = sqlite3.connect(
-                "file:%s?mode=%s" % (self.path, "ro" if READONLY else "rw"), uri=True)
+                "file:%s?mode=%s" % (self.path, "ro" if READONLY else "rw"),
+                uri=True, timeout=30)  # busy timeout: the background
+            # arbol_update holds short write transactions per card; reads
+            # and access-count writes must wait, not fail with "database
+            # is locked"
             self._key = key
             log("db opened (inode %d, mtime %d)" % (st.st_ino, st.st_mtime_ns))
         return self._con
@@ -991,6 +1015,142 @@ def tool_error(text):
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
+# ------------------------------------------------------- startup arbol update
+
+def _arbol_update_python():
+    """The tree venv's python (arbol_update needs numpy/yaml/
+    sentence-transformers); this interpreter when there is no venv (the
+    shadow trees of the tests have none)."""
+    venv_py = os.path.join(ROOT, ".venv", "bin", "python")
+    return venv_py if os.path.exists(venv_py) else sys.executable
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    except OSError:
+        return False
+    return True
+
+
+def acquire_update_lock(lock_path):
+    """O_EXCL lock file holding this pid. True when acquired; None when a
+    live process holds it (callers must skip, never queue). A lock whose
+    pid is dead is reclaimed (crashed server)."""
+    for _ in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                with open(lock_path) as f:
+                    pid = int(f.read().strip())
+            except (OSError, ValueError):
+                pid = 0
+            if pid and _pid_alive(pid):
+                return None
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                return None
+            continue
+        with os.fdopen(fd, "w") as f:
+            f.write(str(os.getpid()))
+        return True
+    return None
+
+
+def release_update_lock(lock_path):
+    try:
+        os.unlink(lock_path)
+    except OSError:
+        pass
+
+
+def _last_json_line(text):
+    """The stats dict arbol_update prints as its last stdout line, or None."""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return None
+
+
+def _run_arbol_update(log_fn=None):
+    """One background arbol_update run. Never raises: every outcome ends in
+    log lines (one line per outcome, plus the start line) and the lock is
+    always released. Basalt down -> the subprocess exits non-zero -> one
+    'failed' line; the cards stay pending for the next start."""
+    log_fn = log_fn or log
+    script = os.path.join(ROOT, "src", "arbol_update.py")
+    if not os.path.exists(script):
+        log_fn("arbol_update: %s not found, skipping" % script)
+        return
+    if acquire_update_lock(ARBOL_UPDATE_LOCK) is None:
+        log_fn("arbol_update: skipped, another update is already running")
+        return
+    t0 = time.monotonic()
+    started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        log_fn("arbol_update: start %s (limit %d cards)"
+               % (started, ARBOL_UPDATE_MAX_CARDS))
+        cmd = [_arbol_update_python(), script,
+               "--limit", str(ARBOL_UPDATE_MAX_CARDS), "--db", DB_PATH]
+        try:
+            proc = subprocess.run(
+                cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=ARBOL_UPDATE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            log_fn("arbol_update: failed: timed out after %ds, killed"
+                   % ARBOL_UPDATE_TIMEOUT_S)
+            return
+        except OSError as exc:
+            log_fn("arbol_update: failed: %s" % exc)
+            return
+        secs = time.monotonic() - t0
+        if proc.returncode != 0:
+            tail = [l for l in proc.stderr.splitlines() if l.strip()]
+            log_fn("arbol_update: failed (rc=%d): %s"
+                   % (proc.returncode, clip(tail[-1], 200) if tail else "no stderr"))
+            return
+        stats = _last_json_line(proc.stdout) or {}
+        processed = stats.get("linked", stats.get("new_cards", 0))
+        problems = len(stats.get("integrity_problems") or [])
+        review = len(stats.get("needs_review") or [])
+        log_fn("arbol_update: done: %d cards in %.1fs, %d failures, %d to review"
+               % (processed, secs, problems, review))
+        pending = stats.get("pending")
+        if isinstance(pending, int) and pending > ARBOL_UPDATE_MAX_CARDS:
+            log_fn("arbol_update: WARNING: %d cards pending, full rebuild "
+                   "recommended (%d processed this run)"
+                   % (pending, processed))
+    finally:
+        release_update_lock(ARBOL_UPDATE_LOCK)
+
+
+def _safe_arbol_update():
+    """Thread entry point: the update must never touch the server."""
+    try:
+        _run_arbol_update()
+    except Exception as exc:
+        log("arbol_update: unexpected error: %s" % exc)
+
+
+def start_arbol_update():
+    """Daemon thread, so main() keeps answering immediately. Returns the
+    thread (tests join it; the server never does)."""
+    t = threading.Thread(target=_safe_arbol_update, name="arbol-update",
+                         daemon=True)
+    t.start()
+    return t
+
+
 def dispatch(method, params, db, cache):
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -1103,6 +1263,10 @@ def main():
         except Exception as exc:
             log("refresh failed at startup: %s" % exc)
         _write_server_status()
+        # Automatic tree update: background daemon thread; the server
+        # answers tool calls without waiting for it (skipped in read-only
+        # mode, which never writes).
+        start_arbol_update()
     db = Db(DB_PATH)
     cache = collections.OrderedDict()
     log("starting (db %s)" % DB_PATH)
