@@ -82,7 +82,7 @@ def main():
         if obj is None:
             fichas[c] = {**base, "ficha": None, "source": "failed", "attempts": attempts}
         else:
-            fichas[c] = {**base, "ficha": obj, "source": "llm", "attempts": attempts, "model": "Qwen3.8-27B-GSQ (llama-server :8092)",
+            fichas[c] = {**base, "ficha": obj, "source": "llm", "attempts": attempts, "model": "qwen4-35b-a3b-nvfp4 (Basalt :8094)",
                          "input_tokens": ntok}
         if (i + 1) % 20 == 0:
             print("fichas %d/%d" % (i + 1, len(ids)), flush=True)

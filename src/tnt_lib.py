@@ -20,7 +20,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import arbol_rules  # noqa: E402
 
-URL = os.environ.get("ARBOL_LLM_URL", "http://127.0.0.1:8092")
+URL = os.environ.get("ARBOL_LLM_URL", "http://127.0.0.1:8094")
 SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 

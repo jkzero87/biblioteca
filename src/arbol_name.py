@@ -106,7 +106,7 @@ def parse(text):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=os.path.join(ROOT, "data", "arbol"))
-    ap.add_argument("--url", default="http://127.0.0.1:8092")
+    ap.add_argument("--url", default="http://127.0.0.1:8094")
     args = ap.parse_args()
     tree = json.load(open(os.path.join(args.dir, "tree_v2_unnamed.json")))
     nodes = tree["nodes"]
