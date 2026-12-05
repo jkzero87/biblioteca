@@ -1,0 +1,236 @@
+{
+ "round": 1,
+ "nodes": [
+  {
+   "path": "consultas-generales/actualidad",
+   "titulo": "Actualidad y noticias",
+   "descripcion": "Preguntas sobre noticias, política, clima y eventos actuales."
+  },
+  {
+   "path": "consultas-generales/cultura",
+   "titulo": "Cultura y entretenimiento",
+   "descripcion": "Consultas sobre música, cine, deportes y cultura general."
+  },
+  {
+   "path": "consultas-generales/otras",
+   "titulo": "Consultas varias",
+   "descripcion": "Preguntas sueltas de conocimiento general sin categoría específica."
+  },
+  {
+   "path": "equipos-y-sistema/esp32-cam",
+   "titulo": "ESP32-CAM",
+   "descripcion": "El módulo de cámara ESP32-CAM y su firmware."
+  },
+  {
+   "path": "equipos-y-sistema/odin-3",
+   "titulo": "Odin 3",
+   "descripcion": "La consola Android AYN Odin 3, control por adb, emuladores y juegos."
+  },
+  {
+   "path": "ia-local/biblioteca",
+   "titulo": "Biblioteca de memoria",
+   "descripcion": "La biblioteca de memoria del agente, tarjetas de sesión, índice FTS, servidor MCP, pistas y árbol de temas."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-2",
+   "titulo": "Fase 2: tarjetas e índice",
+   "descripcion": "Implementación de scripts de inspección, extracción, campos bio, índice de dos niveles y ranking BM25."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-3",
+   "titulo": "Fase 3: medición de RAM",
+   "descripcion": "Medición de consumo de RAM, predicciones y pruebas de rendimiento con consultas reales."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-4",
+   "titulo": "Fase 4: mediciones y cierre",
+   "descripcion": "Mediciones de uso en vivo, correcciones de bloques vacíos, parámetros nuevos y cierre de la fase 4."
+  },
+  {
+   "path": "ia-local/biblioteca/refresco-incremental",
+   "titulo": "Refresco incremental",
+   "descripcion": "Implementación de lógica de re-extracción incremental, integración en servidor y medición de rendimiento."
+  },
+  {
+   "path": "ia-local/biblioteca/servidor-mcp",
+   "titulo": "Servidor MCP residente",
+   "descripcion": "Creación del servidor MCP stdio en Python, registro en dsh y documentación técnica."
+  },
+  {
+   "path": "ia-local/compactacion",
+   "titulo": "Compactación de contexto",
+   "descripcion": "El plugin dsh-compaction-select y la compactación del contexto del agente."
+  },
+  {
+   "path": "ia-local/deepseek-harness",
+   "titulo": "DeepSeek Harness y port Linux",
+   "descripcion": "La app de escritorio DeepSeek Harness (dsh), su port a Linux, sus plugins, presets y mediciones."
+  },
+  {
+   "path": "ia-local/deepseek-harness/discussions",
+   "titulo": "Escaneo de Discussions",
+   "descripcion": "Lectura y clasificación de hilos de GitHub Discussions de deepseek-harness."
+  },
+  {
+   "path": "ia-local/deepseek-harness/instalacion",
+   "titulo": "Script de instalación",
+   "descripcion": "Edición de install_desktop.sh, guardas de lockfile, precheck de red y pruebas."
+  },
+  {
+   "path": "ia-local/deepseek-harness/perfiles",
+   "titulo": "Perfiles y configuración",
+   "descripcion": "Edición de perfiles de dsh, instrucciones globales, presets y ajustes de tokens."
+  },
+  {
+   "path": "ia-local/deepseek-harness/port-linux",
+   "titulo": "Port a Linux",
+   "descripcion": "Documentación de compilación, parches de dependencias, AppImage y gestión de espacio en disco."
+  },
+  {
+   "path": "ia-local/modelo-local",
+   "titulo": "Modelo local y llama.cpp",
+   "descripcion": "El modelo Qwen local servido con llama.cpp, compilaciones, cuantizaciones y medición de velocidad."
+  },
+  {
+   "path": "portafolio/es-reasoning-finetune",
+   "titulo": "es-reasoning-finetune",
+   "descripcion": "Ajuste fino de razonamiento en español y benchmark del modelo 9B con scripts de evaluación en CPU."
+  },
+  {
+   "path": "portafolio/es-reasoning-finetune/analisis-pares",
+   "titulo": "Análisis de pares de razonamiento",
+   "descripcion": "Scripts para comparar razonamientos en español e inglés con datos de MGSM y Belebele."
+  },
+  {
+   "path": "portafolio/jira-rag",
+   "titulo": "jira-rag",
+   "descripcion": "Sistema RAG sobre tickets de Jira con FastAPI, pgvector, Docker, tests y CI."
+  },
+  {
+   "path": "portafolio/local-llm-lab",
+   "titulo": "local-llm-lab",
+   "descripcion": "Laboratorio de LLM local, presets y plugins para dsh, notas de medición."
+  },
+  {
+   "path": "portafolio/rust-lab",
+   "titulo": "rust-lab",
+   "descripcion": "Reescritura en Rust del proxy de imágenes imgproxy y aprendizaje de Rust."
+  }
+ ],
+ "batches": [
+  {
+   "batch": 1,
+   "attempts": 1,
+   "status": "ok",
+   "added": [
+    "consultas-generales/actualidad",
+    "consultas-generales/cultura",
+    "consultas-generales/otras"
+   ],
+   "removed": [],
+   "changes": [
+    "Agregado nodo 'consultas-generales/actualidad' para agrupar preguntas de política y clima.",
+    "Agregado nodo 'consultas-generales/cultura' para agrupar preguntas sobre música y bandas de rock.",
+    "Agregado nodo 'consultas-generales/otras' para agrupar consultas sueltas sin contexto específico."
+   ]
+  },
+  {
+   "batch": 2,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": []
+  },
+  {
+   "batch": 3,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": []
+  },
+  {
+   "batch": 4,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": []
+  },
+  {
+   "batch": 5,
+   "attempts": 1,
+   "status": "ok",
+   "added": [
+    "ia-local/biblioteca/fase-3",
+    "ia-local/biblioteca/fase-4",
+    "ia-local/deepseek-harness/discussions",
+    "ia-local/deepseek-harness/instalacion",
+    "portafolio/es-reasoning-finetune/analisis-pares"
+   ],
+   "removed": [],
+   "changes": [
+    "Creado nodo ia-local/biblioteca/fase-4 para agrupar mediciones y cierre de la fase 4.",
+    "Creado nodo ia-local/biblioteca/fase-3 para agrupar mediciones de RAM de la fase 3.",
+    "Creado nodo ia-local/deepseek-harness/instalacion para agrupar ediciones del script de instalación.",
+    "Creado nodo ia-local/deepseek-harness/discussions para agrupar escaneos de GitHub Discussions.",
+    "Creado nodo portafolio/es-reasoning-finetune/analisis-pares para agrupar scripts de análisis de pares de razonamiento."
+   ]
+  },
+  {
+   "batch": 6,
+   "attempts": 1,
+   "status": "ok",
+   "added": [
+    "ia-local/biblioteca/fase-2",
+    "ia-local/biblioteca/servidor-mcp",
+    "ia-local/deepseek-harness/perfiles"
+   ],
+   "removed": [],
+   "changes": [
+    "Creado nodo ia-local/biblioteca/fase-2 para agrupar las fichas de implementación de tarjetas e índice (Fase 2 y 2b).",
+    "Creado nodo ia-local/biblioteca/servidor-mcp para la implementación del servidor MCP residente (Fase 4).",
+    "Creado nodo ia-local/deepseek-harness/perfiles para la edición de perfiles e instrucciones globales de dsh.",
+    "Movida la ficha [75465668] (Servidor MCP) a ia-local/biblioteca/servidor-mcp.",
+    "Movida la ficha [8b1b3fb3] (Fase 2 tarjetas) a ia-local/biblioteca/fase-2.",
+    "Movida la ficha [21d526c5] (Fase 2b bio/ranking) a ia-local/biblioteca/fase-2.",
+    "Movida la ficha [280e9d46] (Instrucción fija perfil desktop) a ia-local/deepseek-harness/perfiles.",
+    "Asignadas fichas de cultura (bandas de rock/rap) a consultas-generales/cultura.",
+    "Asignadas fichas de política/actualidad (presidentes, fecha) a consultas-generales/actualidad.",
+    "Asignadas fichas sueltas (roca, imagen, conversión, cliente Claude, notas release) a consultas-generales/otras."
+   ]
+  },
+  {
+   "batch": 7,
+   "attempts": 1,
+   "status": "ok",
+   "added": [
+    "ia-local/biblioteca/refresco-incremental",
+    "ia-local/deepseek-harness/port-linux"
+   ],
+   "removed": [],
+   "changes": [
+    "Agregado nodo ia-local/deepseek-harness/port-linux para agrupar documentación de compilación, parches y gestión de disco.",
+    "Agregado nodo ia-local/biblioteca/refresco-incremental para la implementación de la lógica de refresco incremental."
+   ]
+  }
+ ],
+ "changed_paths": true,
+ "added": [
+  "consultas-generales/actualidad",
+  "consultas-generales/cultura",
+  "consultas-generales/otras",
+  "ia-local/biblioteca/fase-2",
+  "ia-local/biblioteca/fase-3",
+  "ia-local/biblioteca/fase-4",
+  "ia-local/biblioteca/refresco-incremental",
+  "ia-local/biblioteca/servidor-mcp",
+  "ia-local/deepseek-harness/discussions",
+  "ia-local/deepseek-harness/instalacion",
+  "ia-local/deepseek-harness/perfiles",
+  "ia-local/deepseek-harness/port-linux",
+  "portafolio/es-reasoning-finetune/analisis-pares"
+ ],
+ "removed": []
+}

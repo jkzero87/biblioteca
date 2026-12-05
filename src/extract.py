@@ -14,7 +14,7 @@ Card fields and their source in the log:
                        end-seed, step/end, turn/end, workspace/changes, ...)
                        written at session close (phase 4 fix, step 1)
   cwd              <- `session.cwd`
-  first_message    <- first `user/message` with data.source.kind == 'user'
+  first_message    <- first non-empty `user/message` with data.source.kind == 'user'
                        whose text does not start with a harness prefix
                        (HARNESS_PREFIXES — harness text is never the user),
                        joined text blocks, truncated to 300 chars
@@ -321,11 +321,12 @@ def extract_card(path, lines=None):
             card["id"] = ev.get("id") or card["id"]
             card["cwd"] = ev.get("cwd")
         elif et == "user/message":
-            if card["first_message"] is None and data.get("source", {}).get("kind") == "user":
+            if not card["first_message"] and data.get("source", {}).get("kind") == "user":
                 text = text_of(data.get("content"))
-                # harness text (HARNESS_PREFIXES) is never the user: it
-                # never fills first_message; the next real user message does
-                if not starts_with_harness_prefix(text):
+                # harness text (HARNESS_PREFIXES) is never the user, and an
+                # empty text (an image-only message) says nothing: neither
+                # fills first_message; the next non-empty user message does
+                if text.strip() and not starts_with_harness_prefix(text):
                     card["first_message"] = text[:300]
         elif et == "tool/call":
             card["tool_call_count"] += 1
@@ -464,6 +465,10 @@ def extract_card(path, lines=None):
     card["_paths"] = paths_seen  # consumed by main() for n_new_files
     if bad_lines:
         card["bad_lines"] = bad_lines
+    if not card["id"]:
+        # stable id derived from the session directory (session-<uuid>) when the log has no session event
+        base = os.path.basename(os.path.dirname(path))
+        card["id"] = base if base.startswith("session-") else card["id"]
     return card
 
 

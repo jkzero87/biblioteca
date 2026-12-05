@@ -1,0 +1,20 @@
+# Test sessions go to the 'pruebas-y-evaluaciones' domain BEFORE the cosine descent (docs/design-arbol.md, v4).
+# Behaviour, not folder:
+#   1. Veto (first): a session that wrote or edited a file (write / edit / str_replace tools, or bash with
+#      >, >>, sed -i, tee, mv, cp, rm) or ran git is real work and never a test (src/arbol_rules.py).
+#   2. Otherwise it is a test if its card's duplicate group has >= min_group_sessions sessions, or its user
+#      messages hold fewer than min_content_words content words, or its first message matches a probe prompt
+#      (normalized: lowercase, no accents, whitespace collapsed, trailing punctuation dropped; "{name}" matches
+#      any run of non-space characters).
+domain: pruebas-y-evaluaciones
+min_content_words: 5
+min_group_sessions: 3
+probe_prompts:
+  # ~/data-engineer-prep/llm/chimi/eval/tasks.py, TASKS[*].prompt (copied 2026-11-23).
+  - "Find all definitions of result_score in {sandbox}/research.py and list their line numbers."
+  - "How many times is result_score defined in {sandbox}/research.py?"
+  - "In {sandbox}/research.py, result_score is defined more than once. Which definition actually runs (i.e. wins after Python evaluates the whole module top to bottom)? Give its line number."
+  - "In {sandbox}/research.py, propose a dry_run deletion of the FIRST dead (shadowed) result_score definition. Report the exact line range you would delete. Do not call the tool with dry_run=false."
+  - "In {sandbox}/research.py, is build_evidence_pack safe to deduplicate down to only its last definition? Answer SAFE or UNSAFE and explain why."
+  # Image probe named by the owner; the only literal variant in the cards on 2026-11-23 (7 cards).
+  - "Describe brevemente esta foto."

@@ -1,0 +1,235 @@
+{
+ "round": 2,
+ "nodes": [
+  {
+   "path": "consultas-generales/actualidad",
+   "titulo": "Actualidad y noticias",
+   "descripcion": "Preguntas sobre noticias, política, clima y eventos actuales."
+  },
+  {
+   "path": "consultas-generales/cultura",
+   "titulo": "Cultura y entretenimiento",
+   "descripcion": "Consultas sobre música, cine, deportes y cultura general."
+  },
+  {
+   "path": "consultas-generales/otras",
+   "titulo": "Consultas varias",
+   "descripcion": "Preguntas sueltas de conocimiento general sin categoría específica."
+  },
+  {
+   "path": "equipos-y-sistema/esp32-cam",
+   "titulo": "ESP32-CAM",
+   "descripcion": "El módulo de cámara ESP32-CAM y su firmware."
+  },
+  {
+   "path": "equipos-y-sistema/odin-3",
+   "titulo": "Odin 3",
+   "descripcion": "La consola Android AYN Odin 3, control por adb, emuladores y juegos."
+  },
+  {
+   "path": "ia-local/biblioteca",
+   "titulo": "Biblioteca de memoria",
+   "descripcion": "La biblioteca de memoria del agente, tarjetas de sesión, índice FTS, servidor MCP, pistas y árbol de temas."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-1",
+   "titulo": "Fase 1: diagnóstico de recall",
+   "descripcion": "Ejecución de la fase 1 con diagnóstico de recall, lectura de planes y scripts de solo lectura."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-2",
+   "titulo": "Fase 2: tarjetas e índice",
+   "descripcion": "Implementación de scripts de inspección, extracción, campos bio, índice de dos niveles y ranking BM25."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-3",
+   "titulo": "Fase 3: medición de RAM",
+   "descripcion": "Medición de consumo de RAM, predicciones y pruebas de rendimiento con consultas reales."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-4",
+   "titulo": "Fase 4: mediciones y cierre",
+   "descripcion": "Mediciones de uso en vivo, correcciones de bloques vacíos, parámetros nuevos y cierre de la fase 4."
+  },
+  {
+   "path": "ia-local/biblioteca/fase-5",
+   "titulo": "Fase 5: medición de uso",
+   "descripcion": "Medición del uso no solicitado de la biblioteca en sesiones específicas y actualización de informes."
+  },
+  {
+   "path": "ia-local/biblioteca/refresco-incremental",
+   "titulo": "Refresco incremental",
+   "descripcion": "Implementación de lógica de re-extracción incremental, integración en servidor y medición de rendimiento."
+  },
+  {
+   "path": "ia-local/biblioteca/servidor-mcp",
+   "titulo": "Servidor MCP residente",
+   "descripcion": "Creación del servidor MCP stdio en Python, registro en dsh y documentación técnica."
+  },
+  {
+   "path": "ia-local/compactacion",
+   "titulo": "Compactación de contexto",
+   "descripcion": "El plugin dsh-compaction-select y la compactación del contexto del agente."
+  },
+  {
+   "path": "ia-local/deepseek-harness",
+   "titulo": "DeepSeek Harness y port Linux",
+   "descripcion": "La app de escritorio DeepSeek Harness (dsh), su port a Linux, sus plugins, presets y mediciones."
+  },
+  {
+   "path": "ia-local/deepseek-harness/discussions",
+   "titulo": "Escaneo de Discussions",
+   "descripcion": "Lectura y clasificación de hilos de GitHub Discussions de deepseek-harness."
+  },
+  {
+   "path": "ia-local/deepseek-harness/instalacion",
+   "titulo": "Script de instalación",
+   "descripcion": "Edición de install_desktop.sh, guardas de lockfile, precheck de red y pruebas."
+  },
+  {
+   "path": "ia-local/deepseek-harness/perfiles",
+   "titulo": "Perfiles y configuración",
+   "descripcion": "Edición de perfiles de dsh, instrucciones globales, presets y ajustes de tokens."
+  },
+  {
+   "path": "ia-local/deepseek-harness/port-linux",
+   "titulo": "Port a Linux",
+   "descripcion": "Documentación de compilación, parches de dependencias, AppImage y gestión de espacio en disco."
+  },
+  {
+   "path": "ia-local/modelo-local",
+   "titulo": "Modelo local y llama.cpp",
+   "descripcion": "El modelo Qwen local servido con llama.cpp, compilaciones, cuantizaciones y medición de velocidad."
+  },
+  {
+   "path": "portafolio/es-reasoning-finetune",
+   "titulo": "es-reasoning-finetune",
+   "descripcion": "Ajuste fino de razonamiento en español y benchmark del modelo 9B con scripts de evaluación en CPU."
+  },
+  {
+   "path": "portafolio/es-reasoning-finetune/analisis-pares",
+   "titulo": "Análisis de pares de razonamiento",
+   "descripcion": "Scripts para comparar razonamientos en español e inglés con datos de MGSM y Belebele."
+  },
+  {
+   "path": "portafolio/jira-rag",
+   "titulo": "jira-rag",
+   "descripcion": "Sistema RAG sobre tickets de Jira con FastAPI, pgvector, Docker, tests y CI."
+  },
+  {
+   "path": "portafolio/local-llm-lab",
+   "titulo": "local-llm-lab",
+   "descripcion": "Laboratorio de LLM local, presets y plugins para dsh, notas de medición."
+  },
+  {
+   "path": "portafolio/rust-lab",
+   "titulo": "rust-lab",
+   "descripcion": "Reescritura en Rust del proxy de imágenes imgproxy y aprendizaje de Rust."
+  }
+ ],
+ "batches": [
+  {
+   "batch": 1,
+   "attempts": 1,
+   "status": "ok",
+   "added": [
+    "ia-local/biblioteca/fase-1",
+    "ia-local/biblioteca/fase-5"
+   ],
+   "removed": [],
+   "changes": [
+    "Agregado nodo ia-local/biblioteca/fase-1 para la ficha [41334c39] (Diagnóstico de recall fase 1).",
+    "Agregado nodo ia-local/biblioteca/fase-5 para la ficha [e5e4e91b] (Medición fase 5 uso biblioteca).",
+    "Asignación de fichas a nodos existentes: [a5c21f99], [c1b74ba1], [71f791ea] a consultas-generales/actualidad; [9bcf2382], [e93d2cb8], [59e1d3c1] a consultas-generales/cultura; [c7f6156f], [0f4e5f2a], [13cc5815], [01a0e0d9], [3e6521e4] a consultas-generales/otras; [46e57f56], [ee1062b9], [ab4166bc], [2122a024], [eb81bd16] a ia-local/deepseek-harness/discussions; [f7f6156f], [73f9ddfc] a ia-local/biblioteca; [97995ddf], [35727408] a equipos-y-sistema/odin-3; [df915824] a portafolio/jira-rag; [7c3472b7] a portafolio/es-reasoning-finetune; [f05fe96d] a portafolio/rust-lab."
+   ]
+  },
+  {
+   "batch": 2,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": [
+    "No se crearon, fusionaron, renombraron ni movieron nodos. Todas las fichas del lote encajan en la taxonomía existente.",
+    "Fichas [86987b85] y [6d7eea23] asignadas a portafolio/local-llm-lab.",
+    "Fichas [1279f1d8] y [48eb66e7] asignadas a portafolio/jira-rag.",
+    "Fichas [9991711c], [353eaf1e], [4861faa9] y [bc448bd5] asignadas a ia-local/biblioteca.",
+    "Ficha [4f8439f2] asignada a ia-local/deepseek-harness (gestión de scripts de inicio relacionados con dsh).",
+    "Ficha [fbefff39] asignada a ia-local/deepseek-harness/port-linux.",
+    "Ficha [907fd2cd] asignada a equipos-y-sistema/odin-3.",
+    "Fichas [094990f4], [cfa50432], [f148540f], [d54cbf7c], [1864acb4], [9809b983] y [e992a743] asignadas a consultas-generales/actualidad.",
+    "Fichas [5f54fe3c] y [ec3e249f] asignadas a consultas-generales/cultura.",
+    "Fichas [748fd965], [c7b8b25f] y [1a832316] asignadas a consultas-generales/otras.",
+    "Ficha [f390285e] asignada a portafolio/es-reasoning-finetune."
+   ]
+  },
+  {
+   "batch": 3,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": [
+    "Sin cambios: Todas las fichas del lote encajan en nodos existentes sin necesidad de crear, fusionar o renombrar nodos.",
+    "Fichas [57c650b0], [f060211b] -> consultas-generales/cultura",
+    "Fichas [7547159f], [51446d93], [2516f527], [edf24088], [cadce4e7], [0388bf95] -> consultas-generales/actualidad",
+    "Fichas [a3013107], [a7ecbf79], [6492c9ad] -> ia-local/deepseek-harness/discussions",
+    "Fichas [758d67bc], [eb2b81d1], [110b800c], [dbc5673f], [0746304a], [abf97961], [edd1734f] -> ia-local/deepseek-harness/port-linux",
+    "Fichas [d74f20ba], [bfcdb36a] -> ia-local/biblioteca/fase-4",
+    "Ficha [044c7b02] -> ia-local/biblioteca/fase-2",
+    "Ficha [50f22ec4] -> ia-local/biblioteca/fase-5",
+    "Ficha [caf6378d] -> equipos-y-sistema/odin-3",
+    "Ficha [210b6416] -> consultas-generales/otras",
+    "Ficha [390b638f] -> portafolio/jira-rag"
+   ]
+  },
+  {
+   "batch": 4,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": [
+    "Sin cambios estructurales: todas las fichas del lote encajan en nodos existentes."
+   ]
+  },
+  {
+   "batch": 5,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": []
+  },
+  {
+   "batch": 6,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": []
+  },
+  {
+   "batch": 7,
+   "attempts": 1,
+   "status": "ok",
+   "added": [],
+   "removed": [],
+   "changes": [
+    "Sin cambios estructurales: todas las fichas del lote encajan en nodos existentes.",
+    "Fichas de 'consultas-generales' (presidente de Colombia, rock colombiano, reforma tributaria, descripciones de imágenes) asignadas a 'actualidad', 'cultura' u 'otras' según su naturaleza.",
+    "Fichas de 'deepseek-harness' (espacio en disco, parches, README, compilación) asignadas a 'port-linux' o 'instalacion' según el contenido técnico.",
+    "Fichas de 'rust-lab' (resumen y búsqueda de memoria) asignadas al nodo raíz del proyecto.",
+    "Fichas de 'es-reasoning-finetune' (actualización objetivo, análisis exceso razonamiento) asignadas al nodo raíz o 'analisis-pares' según el enfoque.",
+    "Fichas de 'biblioteca' (refresco incremental, fase 2) asignadas a sus nodos específicos existentes.",
+    "Fichas de 'modelo-local' (análisis de disco) asignadas al nodo raíz del proyecto."
+   ]
+  }
+ ],
+ "changed_paths": true,
+ "added": [
+  "ia-local/biblioteca/fase-1",
+  "ia-local/biblioteca/fase-5"
+ ],
+ "removed": []
+}

@@ -6,7 +6,10 @@ os.replace). `last_accessed` and `access_count` are carried over from the
 previous db, so a rebuild does not reset them; cards the jsonl does not
 contain are preserved with their access data instead of deleted, and the
 rebuild aborts before touching the db if the previous access data cannot
-be read (only --touch may write last_accessed).
+be read (only --touch may write last_accessed). The topic-tree tables
+(TREE_TABLES) are carried over too: a rebuild never drops nodes,
+card_node, card_embedding or card_merge. Card ids are session ids
+(extract.py), so the tree's card references stay valid across rebuilds.
 
 Two FTS5 tables (unchanged from Phase 2 option B):
   cards_fts    - recollection: first_message, files_touched, bash_commands,
@@ -256,6 +259,40 @@ def insert_card(con, c, project, la, ac):
     )
 
 
+# Tables owned by the topic tree (docs/design-arbol.md). A full rebuild must never drop them: they are copied,
+# schema and rows, from the previous db into the new one before it replaces the old file.
+TREE_TABLES = ("schema_migrations", "nodes", "card_node", "card_embedding", "card_merge", "session_summary")
+# Views over the tree tables, recreated after the tables are copied.
+TREE_VIEWS = ("card_group",)
+
+
+def carry_tree(con, old_path):
+    """Copy the tree tables (with their indexes and views) from old_path into con; return [(table, rows)] copied."""
+    if not os.path.exists(old_path):
+        return []
+    con.execute("ATTACH DATABASE ? AS old", (old_path,))
+    try:
+        present = {name: sql for name, sql in con.execute(
+            "SELECT name, sql FROM old.sqlite_master WHERE type='table'")}
+        kept = []
+        for table in TREE_TABLES:
+            if table not in present:
+                continue
+            con.execute(present[table])
+            con.execute("INSERT INTO main.%s SELECT * FROM old.%s" % (table, table))
+            kept.append((table, con.execute("SELECT COUNT(*) FROM main.%s" % table).fetchone()[0]))
+        for (sql,) in con.execute("SELECT sql FROM old.sqlite_master WHERE type='index' AND sql IS NOT NULL"
+                                  " AND tbl_name IN (%s)" % ",".join("?" * len(TREE_TABLES)), TREE_TABLES).fetchall():
+            con.execute(sql)
+        for (sql,) in con.execute("SELECT sql FROM old.sqlite_master WHERE type='view' AND name IN (%s)"
+                                  % ",".join("?" * len(TREE_VIEWS)), TREE_VIEWS).fetchall():
+            con.execute(sql)
+        con.commit()
+        return kept
+    finally:
+        con.execute("DETACH DATABASE old")
+
+
 def main():
     base = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
     cards_path = os.path.join(base, "cards.jsonl")
@@ -316,8 +353,13 @@ def main():
         con.executemany("INSERT INTO cards_fts VALUES (?,?,?,?,?)", kept_fts)
         con.executemany("INSERT INTO familiar_fts VALUES (?,?)", kept_fam)
     con.commit()
+    # Carry the topic-tree tables (renamed from `kept` so it cannot clash
+    # with the preserved-cards variables above).
+    tree_kept = carry_tree(con, db_path)
     con.close()
     os.replace(tmp, db_path)
+    if tree_kept:
+        print("tree tables carried over: " + ", ".join("%s=%d" % kv for kv in tree_kept))
     size = os.path.getsize(db_path)
     orphans = project_counts.get("orphan", 0)
     top = sorted(project_counts.items(), key=lambda kv: (-kv[1], kv[0]))
