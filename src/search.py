@@ -13,8 +13,8 @@ the footer says which query returned the results (mode=and / mode=or).
 
 Three labels in fixed order — [card] > [familiar] > [searched] — max 5 lines:
   level 1 (recollection): cards_fts over first_message, files_touched,
-                           bash_commands (retrieval commands never appear
-                           here — extract.is_retrieval)
+                           bash_commands, cwd (retrieval commands never
+                           appear here — extract.is_retrieval)
   level 2 (familiarity):  familiar_fts over the lossless familiar_terms,
                            skipping sessions already returned. A hit whose
                            matched familiar terms are ALL retrieval acts is
@@ -66,6 +66,7 @@ CARD_FIELDS = (
     ("first_message", 1, "first_message"),
     ("files_text", 2, "files_touched"),
     ("commands_text", 3, "bash_commands"),
+    ("cwd_text", 4, "cwd"),
 )
 
 

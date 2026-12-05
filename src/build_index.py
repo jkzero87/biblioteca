@@ -6,8 +6,8 @@ os.replace). `last_accessed` and `access_count` are carried over from the
 previous db, so a rebuild does not reset them.
 
 Two FTS5 tables (unchanged from Phase 2 option B):
-  cards_fts    - recollection: first_message, files_touched, bash_commands
-                 (bash_commands never contains retrieval commands — see
+  cards_fts    - recollection: first_message, files_touched, bash_commands,
+                 cwd (bash_commands never contains retrieval commands — see
                  extract.is_retrieval; searching is not evidence)
   familiar_fts - familiarity: familiar_terms (lossless, no cap, retrieval
                  included)
@@ -140,9 +140,10 @@ CREATE TABLE IF NOT EXISTS cards (
     access_count INTEGER,
     source_map TEXT
 );
--- recollection: curated, capped display fields
+-- recollection: curated, capped display fields (+ cwd path components,
+-- so a project name like "jira-rag" matches /home/jkzero/jira-rag)
 CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
-    id, first_message, files_text, commands_text, tokenize='unicode61'
+    id, first_message, files_text, commands_text, cwd_text, tokenize='unicode61'
 );
 -- familiarity: lossless per-session term list
 CREATE VIRTUAL TABLE IF NOT EXISTS familiar_fts USING fts5(
@@ -194,12 +195,13 @@ def insert_card(con, c, project, la, ac):
     fm = c.get("first_message")
     fm_fts = "" if extract.starts_with_harness_prefix(fm) else (fm or "")
     con.execute(
-        "INSERT INTO cards_fts VALUES (?,?,?,?)",
+        "INSERT INTO cards_fts VALUES (?,?,?,?,?)",
         (
             c["id"],
             fm_fts,
             " ".join(c.get("files_touched", [])),
             "\n".join(c.get("bash_commands", [])),
+            c.get("cwd") or "",
         ),
     )
     con.execute(

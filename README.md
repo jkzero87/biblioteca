@@ -172,7 +172,8 @@ server modules into a temp tree and starts the server there; the real
 - **Cue hook (experimental):** [`plugin/dsh-biblioteca-cue/`](plugin/dsh-biblioteca-cue/README.md) —
   in-turn cues from the familiarity index, the mechanical trigger of
   [`docs/design.md:103`](docs/design.md). Merged into `main` (PR #1, commit
-  7f58ebe) but **not installed in the agent** yet.
+  7f58ebe) and **installed in the agent** (desktop profile `package.json`);
+  workspace-scoped since 2026-12-03.
 - **Known limitations** ([`docs/decisions.md`](docs/decisions.md)):
   - the per-session read budget is keyed by the opened session id, not by the agent
     session (one server process for all sessions) — [`docs/decisions.md:82`](docs/decisions.md);

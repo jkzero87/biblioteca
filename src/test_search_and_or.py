@@ -74,7 +74,8 @@ def build_db(path, fixtures=None):
         error_count INTEGER, n_commits INTEGER, n_writes INTEGER,
         access_count INTEGER, last_accessed TEXT, project TEXT, source_map TEXT);
     CREATE VIRTUAL TABLE cards_fts USING fts5(
-        id, first_message, files_text, commands_text, tokenize='unicode61');
+        id, first_message, files_text, commands_text, cwd_text,
+        tokenize='unicode61');
     CREATE VIRTUAL TABLE familiar_fts USING fts5(
         id, terms_text, tokenize='unicode61');
     """)
@@ -90,7 +91,9 @@ def build_db(path, fixtures=None):
             " :last_accessed, :project, :source_map)",
             dict(
                 id=sid, source="dsh", start=start, end=end,
-                cwd="/home/jkzero/jira-rag", first_message=first,
+                # neutral cwd: no REAL_QUERY word may match it, or the
+                # AND-fallback premise ("no session has all 5 words") dies
+                cwd="/home/jkzero/work", first_message=first,
                 files=json.dumps(files), bash_commands=json.dumps(commands),
                 command_classes=json.dumps(["read"] * len(commands)),
                 file_classes=json.dumps(["write"] * len(files)),
@@ -101,8 +104,9 @@ def build_db(path, fixtures=None):
                 project="/home/jkzero/jira-rag", source_map="{}",
             ),
         )
-        con.execute("INSERT INTO cards_fts VALUES (?,?,?,?)",
-                    (sid, first, " ".join(files), " ".join(commands)))
+        con.execute("INSERT INTO cards_fts VALUES (?,?,?,?,?)",
+                    (sid, first, " ".join(files), " ".join(commands),
+                     "/home/jkzero/work"))
         con.execute("INSERT INTO familiar_fts VALUES (?,?)", (sid, " ".join(terms)))
     con.commit()
     con.close()
