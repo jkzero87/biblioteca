@@ -31,8 +31,9 @@ Over stdio:
       on disk (this test's own session, mid-turn) must end up neither a
       card nor an indexed row.
 Prints each response truncated to 300 chars, the elapsed ms, and the
-response token count (POST 127.0.0.1:8092/tokenize, with the API key as
-an Authorization: Bearer header - the key is never printed).
+response token count (POST 127.0.0.1:8094/tokenize on Basalt, with the
+API key as an Authorization: Bearer header - the key is never printed;
+if the service is unreachable the token line is skipped with a message).
 
 Stdlib only.
 """
@@ -44,6 +45,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,7 +53,7 @@ TMP = tempfile.mkdtemp(prefix="libstdio-")
 DB = os.path.join(TMP, "data", "library.db")
 QUERY = "adb"  # from data/phase3_queries.json (Phase 3 list), dsh-scratch
 SID = "session-c5f86181-d002-4a54-b7a1-7d647da9c2e4"
-TOKENIZE_URL = "http://127.0.0.1:8092/tokenize"
+TOKENIZE_URL = "http://127.0.0.1:8094/tokenize"  # Basalt (was the retired 27B on :8092)
 TRAILER_RE = re.compile(r"^next: from_seq=(\d+) \((\d+) events left, ~(\d+) tokens\)$")
 LANDMARK_RE = re.compile(r"^\[(\d+)\] \[(?:user|observed)\] ")
 
@@ -72,16 +74,28 @@ def build_shadow_tree():
 
 
 def tokenize(text):
-    """Token count of text from llama-server /tokenize. The API key is
-    read from ~/.config/llama/api_key, sent as Authorization: Bearer,
-    and never printed."""
-    key = open(os.path.expanduser("~/.config/llama/api_key")).read().strip()
+    """Token count of text from Basalt's /tokenize (:8094), same request
+    shape as before. The API key is read and sent the way tnt_lib._auth
+    does: $LLAMA_API_KEY first, else the first non-comment line of
+    ~/.config/llama/api_key, as Authorization: Bearer - never printed.
+    Returns None when the service is unreachable."""
+    key = os.environ.get("LLAMA_API_KEY", "").strip()
+    if not key:
+        try:
+            with open(os.path.expanduser("~/.config/llama/api_key")) as fh:
+                key = next((l.strip() for l in fh if l.strip() and not l.startswith("#")), "")
+        except OSError:
+            key = ""
     body = json.dumps({"content": text}).encode("utf-8")
-    req = urllib.request.Request(TOKENIZE_URL, data=body,
-                                 headers={"Content-Type": "application/json",
-                                          "Authorization": "Bearer " + key})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return len(json.load(r)["tokens"])
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(TOKENIZE_URL, data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return len(json.load(r)["tokens"])
+    except urllib.error.URLError:
+        return None
 
 
 def main():
@@ -121,7 +135,12 @@ def main():
 
         def show_tokens(label, res):
             t = res["content"][0]["text"]
-            print("  %-24s tokens: %d (%d chars)" % (label, tokenize(t), len(t)))
+            n = tokenize(t)
+            if n is None:
+                print("  %-24s tokens: SKIP (tokenize service at %s unreachable)"
+                      % (label, TOKENIZE_URL))
+            else:
+                print("  %-24s tokens: %d (%d chars)" % (label, n, len(t)))
 
         # (a) probe first: clients that probe server/discover must get -32601 at once
         msg, ms = call("server/discover", mid=0)
