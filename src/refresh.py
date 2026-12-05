@@ -173,7 +173,6 @@ def refresh(db=DB_PATH):
                             ref.add(t)
                 except Exception:
                     pass
-            carry = build_index.carry_access(db)
             repos = build_index.find_git_repos()
             seen = set(ref)
             now = datetime.datetime.now(datetime.timezone.utc).strftime(
@@ -184,7 +183,16 @@ def refresh(db=DB_PATH):
                 paths = card.pop("_paths", set())
                 card["n_new_files"] = len(paths - seen)
                 seen |= paths
-                last_accessed, access_count = carry.get(sid, (None, 0))
+                # Read the access data inside the write transaction, right
+                # before the DELETE: never overwrite a --touch that landed
+                # after this batch started, and never erase stamps because a
+                # separate read of the db failed (2026-12-04: carry_access
+                # returned {} on any sqlite3.Error and every re-indexed card
+                # would come back with last_accessed=NULL).
+                old = con.execute(
+                    "SELECT last_accessed, access_count FROM cards WHERE id = ?",
+                    (sid,)).fetchone()
+                last_accessed, access_count = old if old else (None, 0)
                 project = build_index.assign_project(
                     card.get("cwd"), card.get("files_touched") or [], repos)
                 con.execute("DELETE FROM cards WHERE id = ?", (sid,))

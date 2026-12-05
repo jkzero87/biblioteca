@@ -3,7 +3,10 @@
 
 Reads data/cards.jsonl, rebuilds data/library.db atomically (temp file +
 os.replace). `last_accessed` and `access_count` are carried over from the
-previous db, so a rebuild does not reset them.
+previous db, so a rebuild does not reset them; cards the jsonl does not
+contain are preserved with their access data instead of deleted, and the
+rebuild aborts before touching the db if the previous access data cannot
+be read (only --touch may write last_accessed).
 
 Two FTS5 tables (unchanged from Phase 2 option B):
   cards_fts    - recollection: first_message, files_touched, bash_commands,
@@ -96,22 +99,65 @@ def assign_project(cwd, files, repos):
 
 
 def carry_access(db_path):
-    """id -> (last_accessed, access_count) from the old db, if present."""
+    """id -> (last_accessed, access_count) from the old db, if present.
+
+    Raises sqlite3.Error if the old db exists but cannot be read. Callers
+    must not proceed on failure: an empty carry would reset every card's
+    access data (2026-12-04: the silent `except sqlite3.Error: pass` here
+    made a locked or unreadable db erase all stamps).
+    """
     out = {}
     if not os.path.exists(db_path):
         return out
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         cols = {r[1] for r in con.execute("PRAGMA table_info(cards)")}
         if "last_accessed" in cols and "access_count" in cols:
             for sid, la, ac in con.execute(
                 "SELECT id, last_accessed, access_count FROM cards"
             ):
                 out[sid] = (la, ac)
+    finally:
         con.close()
-    except sqlite3.Error:
-        pass
     return out
+
+
+def preserved_rows(db_path, keep_ids):
+    """(cards, cards_fts, familiar_fts) rows of existing cards whose id is
+    NOT in keep_ids, so a rebuild from cards.jsonl does not destroy cards
+    the jsonl does not contain (2026-12-04: a stale jsonl rebuilt the live
+    db and deleted 241 cards, 51 of them stamped).
+
+    Raises sqlite3.Error if the old db cannot be read (callers must abort)
+    and ValueError if its cards columns do not match SCHEMA, since rows are
+    copied positionally. FTS rows are kept only for ids whose card row is
+    kept, so no orphan FTS entries survive a rebuild.
+    """
+    if not os.path.exists(db_path):
+        return [], [], []
+    ref = sqlite3.connect(":memory:")
+    try:
+        ref.executescript(SCHEMA)
+        expected = [r[1] for r in ref.execute("PRAGMA table_info(cards)")]
+    finally:
+        ref.close()
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(cards)")]
+        if cols != expected:
+            raise ValueError(
+                "cards columns %s != current schema %s" % (cols, expected))
+        rows = [r for r in con.execute("SELECT * FROM cards")
+                if r[0] not in keep_ids]
+        ids = {r[0] for r in rows}
+        fts = [r for r in con.execute(
+            "SELECT id, first_message, files_text, commands_text, cwd_text "
+            "FROM cards_fts") if r[0] in ids]
+        fam = [r for r in con.execute(
+            "SELECT id, terms_text FROM familiar_fts") if r[0] in ids]
+    finally:
+        con.close()
+    return rows, fts, fam
 
 
 SCHEMA = """
@@ -228,14 +274,19 @@ def main():
                 cards.append(json.loads(line))
     cards.sort(key=lambda c: c["id"])
 
-    carry = carry_access(db_path)
+    try:
+        carry = carry_access(db_path)
+    except sqlite3.Error as e:
+        sys.exit("build_index: refusing to rebuild: cannot read access data "
+                 "from %s: %s" % (db_path, e))
     repos = find_git_repos()
 
     tmp = db_path + ".tmp"
     if os.path.exists(tmp):
         os.remove(tmp)
-    if os.path.exists(db_path):
-        os.remove(db_path)
+    # No os.remove(db_path) here: os.replace below swaps atomically, and
+    # deleting the old db first would leave no library at all if the build
+    # failed between the two.
     con = sqlite3.connect(tmp)
     create_schema(con)
     project_counts = {}
@@ -244,6 +295,26 @@ def main():
         project_counts[project] = project_counts.get(project, 0) + 1
         la, ac = carry.get(c["id"], (None, 0))
         insert_card(con, c, project, la, ac)
+    con.commit()
+    # Keep the cards the jsonl does not contain, with their access data: a
+    # rebuild must never destroy existing cards (2026-12-04).
+    try:
+        kept_cards, kept_fts, kept_fam = preserved_rows(
+            db_path, set(c["id"] for c in cards))
+    except sqlite3.Error as e:
+        con.close()
+        sys.exit("build_index: refusing to finish the rebuild: cannot read "
+                 "existing cards from %s: %s (old db left untouched)"
+                 % (db_path, e))
+    except ValueError as e:
+        kept_cards = kept_fts = kept_fam = []
+        print("build_index: WARNING: not preserving existing cards: %s" % e,
+              file=sys.stderr)
+    if kept_cards:
+        con.executemany("INSERT INTO cards VALUES ("
+                        + ",".join(["?"] * 23) + ")", kept_cards)
+        con.executemany("INSERT INTO cards_fts VALUES (?,?,?,?,?)", kept_fts)
+        con.executemany("INSERT INTO familiar_fts VALUES (?,?)", kept_fam)
     con.commit()
     con.close()
     os.replace(tmp, db_path)
