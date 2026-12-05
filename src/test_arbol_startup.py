@@ -305,21 +305,17 @@ class TestNonReadonlyShadowStillBoots(unittest.TestCase):
             [sys.executable, os.path.join(tmp, "src", "library_server.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env)
-        try:
-            msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                   "params": {"protocolVersion": "2025-11-25",
-                              "capabilities": {},
-                              "clientInfo": {"name": "t", "version": "0"}}}
-            proc.stdin.write(json.dumps(msg) + "\n")
-            proc.stdin.flush()
-            self.assertIn("result", json.loads(
-                proc.stdout.readline()))
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        _, stderr = proc.communicate(timeout=20)
+        # The request goes through communicate(input=...): it writes it,
+        # closes stdin (the server exits on EOF) and reaps the process,
+        # returning stdout/stderr. A manual stdin.close() before
+        # communicate() raises ValueError on Python 3.12 (flush of a
+        # closed file), so the close is communicate's job.
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-11-25",
+                          "capabilities": {},
+                          "clientInfo": {"name": "t", "version": "0"}}}
+        stdout, stderr = proc.communicate(json.dumps(msg) + "\n", timeout=20)
+        self.assertIn("result", json.loads(stdout.splitlines()[0]))
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertNotIn("arbol_update", stderr)
         self.assertFalse(os.path.exists(
