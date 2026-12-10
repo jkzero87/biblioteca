@@ -57,6 +57,22 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOKEN_BUDGET = 1500
 LLM_MODEL = "qwen4-35b-a3b-nvfp4 (Basalt :8094)"  # the model string tnt_summarize records
 REVIEW_TABLE = "card_update_review"
+# Every log line also goes here with an ISO timestamp: failures used to reach
+# stderr only and nobody saw them (docs/arbol-diag-20261210.md).
+ARBOL_LOG = os.path.join(ROOT, "data", "arbol_update.log")
+
+
+def log(msg):
+    """stderr plus the same line, prefixed with an ISO timestamp, appended to data/arbol_update.log.
+
+    A log-file error never breaks the update: the stderr line is the contract.
+    """
+    print(msg, file=sys.stderr, flush=True)
+    try:
+        with open(ARBOL_LOG, "a") as fh:
+            fh.write("%s %s\n" % (dt.datetime.now().astimezone().isoformat(timespec="seconds"), msg))
+    except OSError:
+        pass
 
 # The e5 snapshot of the tree lives in scratch/hf-home; point HF_HOME there when the default cache has none.
 if not os.environ.get("HF_HOME") and os.path.isdir(os.path.join(ROOT, "scratch", "hf-home")):
@@ -345,21 +361,24 @@ def run(con, args):
         vec_all.setdefault(r["card_id"], np.frombuffer(r["vector"], dtype="<f4"))
     missing = [c for c in first if c not in vec_all]
     if missing:
-        raise SystemExit("%d cards sin vector: %s" % (len(missing), missing[:5]))
+        # Cards without a vector sit this run out and stay pending for the next
+        # one (the server embeds at most ARBOL_UPDATE_MAX_CARDS per start); the
+        # cards that do have vectors are linked as usual and the exit stays 0.
+        log("skipped %d cards without vector (pending for next run)" % len(missing))
     group_size = group_sizes(vec_all, first, float(cfg["duplicate_cosine"]), float(cfg["duplicate_jaccard"]))
 
     baseline, baseline_src = build_time_sizes(con, tree_path)
     counts = dict(baseline)
     matchers = arbol_rules.probe_matchers(tests.get("probe_prompts") or [])
-    log = {}
+    tok = {}  # LLM token counters (named tok, not log: log() is the logging function)
     updates, reviews, warnings, warned = [], [], [], set()
     for row in new_cards:
         cid = row["id"]
         t0 = time.monotonic()
-        p_before, c_before = log.get("prompt_tokens", 0), log.get("completion_tokens", 0)
+        p_before, c_before = tok.get("prompt_tokens", 0), tok.get("completion_tokens", 0)
         v6, ficha_sig, _ = card_signals(row, home, folders)
         veto = bool(v6["fixed"]) or v6["used_git"]
-        rec = summarize_card(ficha_sig, group_size[cid], projects, log)
+        rec = summarize_card(ficha_sig, group_size[cid], projects, tok)
         if rec["ficha"] is None:
             rec["ficha"] = dict(FAILED)
         is_test, tag = test_rule(veto, group_size[cid], arbol_rules.is_probe(row["first_message"], matchers),
@@ -384,7 +403,7 @@ def run(con, args):
             path = nearest_leaf_path(vectors[cid], ctx)
             source, review = base_source + ":nearest", "no hay hojas en el conjunto permitido"
         else:
-            path, csource = classify_card(rec["ficha"], v6["hints"], allowed, ctx["desc"], log)
+            path, csource = classify_card(rec["ficha"], v6["hints"], allowed, ctx["desc"], tok)
             if path is None:
                 path = nearest_leaf_path(vectors[cid], ctx, allowed)
                 source, review = base_source + ":nearest", csource
@@ -405,8 +424,8 @@ def run(con, args):
         updates.append((cid, node_id, source, summary, vectors[cid]))
         if review:
             reviews.append({"card": cid, "path": path, "reason": review})
-        ptok = log.get("prompt_tokens", 0) - p_before
-        ctok = log.get("completion_tokens", 0) - c_before
+        ptok = tok.get("prompt_tokens", 0) - p_before
+        ctok = tok.get("completion_tokens", 0) - c_before
         print("%s | %s | %.1fs | %d+%d tokens%s"
               % (cid, path, time.monotonic() - t0, ptok, ctok, " | REVISAR: %s" % review if review else ""))
 
@@ -414,11 +433,15 @@ def run(con, args):
         vec_all = {r["card_id"]: np.frombuffer(r["vector"], dtype="<f4")
                    for r in con.execute("SELECT card_id, vector FROM card_embedding")}
         sync_artifacts(tree_path, updates, vec_all, {row["id"]: card_text(row) for row in new_cards})
-    problems = arbol_store.integrity(con)
+    # Cards skipped for lack of a vector are pending by design: exclude them from
+    # the integrity check so the exit code stays 0 when the only issue is skips.
+    expected = None if not missing else set(first) - set(missing)
+    problems = arbol_store.integrity(con, expected_cards=expected)
     stats = {"new_cards": len(new_cards), "linked": len(updates), "pending": pending,
+             "skipped": len(missing),
              "needs_review": reviews, "warnings": warnings,
              "baseline": baseline_src, "integrity_problems": problems,
-             "llm": {k: log.get(k, 0) for k in ("requests", "prompt_tokens", "completion_tokens", "retries")}}
+             "llm": {k: tok.get(k, 0) for k in ("requests", "prompt_tokens", "completion_tokens", "retries")}}
     print(json.dumps(stats, ensure_ascii=False))
     return 0 if not problems else 1
 

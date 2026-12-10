@@ -631,6 +631,78 @@ class ArbolUpdateTest(unittest.TestCase):
         self.assertEqual(arbol_store.integrity(self.con), [])
 
 
+def _skip_tree_db(path, n_cards):
+    """A minimal sound tree (root + one leaf tagged with the tree's model) and n_cards unlinked cards."""
+    con = sqlite3.connect(path, isolation_level=None)
+    con.execute("CREATE TABLE cards (id TEXT PRIMARY KEY, start TEXT, first_message TEXT)")
+    for i in range(n_cards):
+        con.execute("INSERT INTO cards VALUES (?, ?, '')", ("c%02d" % i, "2026-12-%02d" % (i + 1)))
+    arbol_store.up(con)
+    return con
+
+
+class SkipUnembeddedTest(unittest.TestCase):
+    """Cards without a vector are skipped (pending for the next run), never fail the whole run.
+
+    docs/arbol-diag-20261210.md: the server embeds at most 20 pending cards per start, so once
+    pending > 20 the old 'N cards sin vector' SystemExit fired at every start and the tree has
+    not updated since 2026-12-05. Model stages are stubbed: no server, no embedding model.
+    """
+
+    def setUp(self):
+        from unittest import mock
+        import arbol_update  # noqa: F401  (import here: pulls tnt modules, keeps collection cheap)
+        self.arbol_update = arbol_update
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        # The run's log lines go to a temp file, never to data/arbol_update.log.
+        self.log_path = os.path.join(d, "arbol_update.log")
+        patcher = mock.patch.object(arbol_update, "ARBOL_LOG", self.log_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.db = os.path.join(d, "library.db")
+        self.con = _skip_tree_db(self.db, 25)
+        self.addCleanup(self.con.close)
+        rev = arbol_update.model_revision(arbol_update.MODEL)
+        for nid, parent, depth, slug in ((0, None, 0, "raiz"), (1, 0, 1, "hoja")):
+            self.con.execute(
+                "INSERT INTO nodes (id, parent_id, slug, title, description, depth, created_at, updated_at,"
+                " embedding_model, embedding_model_revision, name_source) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (nid, parent, slug, "t", "d", depth, "x", "x", arbol_update.MODEL, rev, "rule"))
+        self.args = ["--db", self.db, "--dir", d, "--config", os.path.join(ROOT, "config"), "--limit", "20"]
+
+    def run_update(self):
+        from unittest import mock
+        with mock.patch.multiple(self.arbol_update, card_signals=_stub_signals, embed_cards=_stub_embed,
+                                 summarize_card=_stub_ficha, classify_card=_stub_classify_ok):
+            return self.arbol_update.main(self.args)
+
+    def pending_count(self):
+        return self.con.execute(
+            "SELECT COUNT(*) FROM cards c LEFT JOIN card_node cn ON cn.card_id = c.id"
+            " LEFT JOIN card_merge cm ON cm.card_id = c.id"
+            " WHERE cn.card_id IS NULL AND cm.card_id IS NULL").fetchone()[0]
+
+    def test_run_links_the_embedded_cards_and_skips_the_rest_with_rc_0(self):
+        self.assertEqual(self.run_update(), 0, "skipped cards must not fail the run")
+        linked = sorted(r[0] for r in self.con.execute("SELECT card_id FROM card_node"))
+        self.assertEqual(linked, ["c%02d" % i for i in range(20)], "the first 20 by start,id are linked")
+        self.assertEqual(self.pending_count(), 5, "the unembedded cards stay pending")
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM card_embedding").fetchone()[0], 20)
+        with open(self.log_path) as fh:
+            self.assertIn("skipped 5 cards without vector (pending for next run)", fh.read())
+
+    def test_second_run_links_the_cards_that_got_vectors(self):
+        self.assertEqual(self.run_update(), 0)  # links 20, skips 5
+        self.assertEqual(self.run_update(), 0, "the second run links the remaining 5 without failing")
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM card_node").fetchone()[0], 25)
+        self.assertEqual(self.pending_count(), 0)
+        self.assertEqual(arbol_store.integrity(self.con), [])
+        with open(self.log_path) as fh:
+            skips = [l for l in fh if "skipped" in l]
+        self.assertEqual(len(skips), 1, "only the first run skips; the second run finds vectors for all")
+
+
 class StoredTreeTest(unittest.TestCase):
     def test_built_tree_stores_cleanly_on_a_copy(self):
         d = tempfile.mkdtemp()
