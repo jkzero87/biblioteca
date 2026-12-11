@@ -24,6 +24,7 @@ Wiring:
   start skips), any failure is one log line and never touches the server.
 """
 import collections
+import csv
 import datetime
 import difflib
 import json
@@ -140,7 +141,8 @@ TOOLS = [
         "name": "library_search",
         "description": (
             "Search past work sessions. Returns ≤8 one-line cards. Then use "
-            "library_open on an id."
+            "library_open on an id. With path: sessions worked in that "
+            "folder and its disk-catalog entry."
         ),
         "inputSchema": {
             "type": "object",
@@ -150,8 +152,12 @@ TOOLS = [
                     "type": "string",
                     "description": "Restrict to this project (path or repo basename).",
                 },
+                "path": {
+                    "type": "string",
+                    "description": "Folder: sessions worked there + disk catalog entry.",
+                },
             },
-            "required": ["query"],
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -288,11 +294,17 @@ def _clip_card(line):
     return header + "  " + snip if snip else header
 
 
-def library_search(db, query, project):
+def library_search(db, query, project, path=None):
     """Same two-level logic as src/search.py (delegated to search.run_search):
     AND first, falling back to any word (OR) when AND finds nothing, with the
     mode reported in the trailer; records access only for the returned
-    [card] hits (the server is the --touch consumer)."""
+    [card] hits (the server is the --touch consumer).
+
+    With a path argument the query is ignored and the path answer is built
+    instead (_library_search_path): sessions worked inside the path plus the
+    disk catalog entry for it."""
+    if path is not None:
+        return _library_search_path(db, path)
     # Phase 5: the index is fresh when the search runs; a refresh failure
     # must never fail the search (log it and search the stale index).
     # In read-only mode the refresh is skipped entirely (it would write).
@@ -350,6 +362,237 @@ def library_search(db, query, project):
         trailer += " (%d card%s not shown)" % (
             omitted, "" if omitted == 1 else "s")
     return tool_ok("\n".join(shown) + "\n" + trailer)
+
+
+# ---------------------------------------------------------------- path mode
+
+# library_search with a path argument answers "what is this path and what did
+# we do with it": the sessions that worked inside the path (cards table +
+# session_summary titles) and, when the hdd-indice catalog is configured,
+# what the disk catalog knows about the path. The catalog CSV (columns
+# ruta,tamano_bytes,fecha among others) is named by the BIBLIOTECA_INDEX_CSV
+# env var and is NEVER read at server start: it is loaded lazily on the first
+# path query and cached until its mtime/size change. Without the env var or
+# with an unreadable CSV the sessions part is returned alone, plus one line
+# saying the disk index is not available.
+INDEX_CSV_ENV = "BIBLIOTECA_INDEX_CSV"
+PATH_MAX_SESSIONS = 8   # most recent sessions shown for a path
+PATH_MAX_SAME_NAME = 3  # catalog entries shown when the path is not found
+PATH_TITLE_CHARS = 60   # tema / first-message clip in a session line
+
+# {csv_path: ((mtime_ns, size), rows_or_None)}; rows is a list of
+# (ruta, tamano_bytes, fecha) or None when the file cannot be read.
+_INDEX_CSV_CACHE = {}
+
+
+def _norm_path(p):
+    """Strip surrounding space and trailing slashes ("/" kept alone)."""
+    p = p.strip()
+    while len(p) > 1 and p.endswith("/"):
+        p = p[:-1]
+    return p
+
+
+def _inside(p, root):
+    """True when p is root itself or lives under it (component-wise)."""
+    return p == root or p.startswith(root + "/")
+
+
+def _human_bytes(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if abs(n) < 1024.0:
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "%.1f TB" % n
+
+
+def _index_csv_rows(csv_path):
+    """Lazily load the hdd-indice catalog CSV; cached until its mtime (or
+    size) changes. Returns [(ruta, tamano_bytes, fecha)], or None when the
+    file is missing or unreadable (the caller reports it is unavailable)."""
+    try:
+        st = os.stat(csv_path)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _INDEX_CSV_CACHE.get(csv_path)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    rows = None
+    try:
+        with open(csv_path, newline="", encoding="utf-8-sig") as fh:
+            rows = []
+            for row in csv.DictReader(fh):
+                ruta = (row.get("ruta") or "").strip()
+                if not ruta:
+                    continue
+                try:
+                    tam = int(row.get("tamano_bytes") or 0)
+                except ValueError:
+                    tam = 0
+                rows.append((ruta, tam, (row.get("fecha") or "").strip()))
+    except (OSError, UnicodeDecodeError, csv.Error):
+        rows = None
+    _INDEX_CSV_CACHE[csv_path] = (key, rows)
+    return rows
+
+
+def _sessions_under_path(con, p):
+    """Cards whose cwd or any touched file is inside p, most recent first
+    (end, falling back to start). The SQL LIKE prefilter only narrows the
+    scan; every row is verified in Python (cwd component-wise, files as a
+    JSON list), so LIKE wildcards in p never leak into the results."""
+    like_esc = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = con.execute(
+        "SELECT c.id, c.start, c.end, c.cwd, c.files, c.n_writes, c.n_commits,"
+        " s.tema"
+        " FROM cards c LEFT JOIN session_summary s ON s.card_id = c.id"
+        " WHERE c.cwd = ? OR c.cwd LIKE ? ESCAPE '\\' OR c.files LIKE ?"
+        " ESCAPE '\\'"
+        " ORDER BY COALESCE(c.end, c.start) DESC, c.id",
+        (p, like_esc + "/%", "%" + like_esc + "%")).fetchall()
+    out = []
+    for sid, start, end, cwd, files, n_writes, n_commits, tema in rows:
+        hit = _inside(cwd or "", p)
+        if not hit and files:
+            try:
+                fl = json.loads(files)
+            except (ValueError, TypeError):
+                fl = []
+            hit = isinstance(fl, list) and any(
+                isinstance(f, str) and _inside(f, p) for f in fl)
+        if hit:
+            out.append((sid, start, end, tema, n_writes, n_commits))
+    return out
+
+
+def _catalog_lookup(rows, p):
+    """Look p up in the catalog rows. The catalog stores paths relative to
+    its root, so an absolute path is also tried as any component-suffix of
+    itself ("/disk-root/X" matches the catalog's "X"); longest suffix wins.
+
+    Returns one of:
+      {"kind": "folder", "root": r, "n": n, "bytes": b, "newest": d}
+      {"kind": "file", "ruta": r, "tam": b, "fecha": d}
+      {"kind": "same_name", "entries": [...], "total": n}  (may have moved)
+      {"kind": "not_found"}
+    """
+    parts = p.split("/")
+    candidates = []
+    for i in range(len(parts)):  # longest first: p itself, then suffixes
+        cand = "/".join(parts[i:])
+        if cand:
+            candidates.append(cand)
+    for r in candidates:
+        pre = r + "/"
+        n = 0
+        total = 0
+        newest = ""
+        file_row = None
+        is_folder = False
+        for ruta, tam, fecha in rows:
+            if ruta == r:
+                if file_row is None:
+                    file_row = (ruta, tam, fecha)
+            elif ruta.startswith(pre):
+                is_folder = True
+                n += 1
+                total += tam
+                if fecha and fecha > newest:
+                    newest = fecha
+        if is_folder:
+            return {"kind": "folder", "root": r, "n": n, "bytes": total,
+                    "newest": newest}
+        if file_row is not None:
+            return {"kind": "file", "ruta": file_row[0], "tam": file_row[1],
+                    "fecha": file_row[2]}
+    # Not in the catalog: it may have moved. Up to PATH_MAX_SAME_NAME
+    # entries sharing the file or folder name.
+    base = p.rsplit("/", 1)[-1]
+    matches = [(ruta, tam, fecha) for ruta, tam, fecha in rows
+               if ruta.rsplit("/", 1)[-1] == base]
+    if not matches:
+        return {"kind": "not_found"}
+    return {"kind": "same_name", "entries": matches[:PATH_MAX_SAME_NAME],
+            "total": len(matches)}
+
+
+def _path_report(p, sessions):
+    """Render the path answer: sessions first, then the disk index part."""
+    lines = []
+    if not sessions:
+        lines.append("Sessions in %s: none" % p)
+    else:
+        shown = sessions[:PATH_MAX_SESSIONS]
+        head = "Sessions in %s (%d" % (p, len(sessions))
+        if len(sessions) > PATH_MAX_SESSIONS:
+            head += ", showing %d" % PATH_MAX_SESSIONS
+        lines.append(head + "):")
+        for sid, start, end, tema, n_writes, n_commits in shown:
+            date = (start or end or "")[:10] or "?"
+            title = clip(tema or "", PATH_TITLE_CHARS)
+            if not title:
+                title = "(no title)"
+            wrote = "yes" if (n_writes or 0) > 0 or (n_commits or 0) > 0 else "no"
+            lines.append("- %s  %s  wrote/committed: %s  %s"
+                         % (date, title, wrote, sid))
+    # Disk index part: sessions alone + one line when unavailable.
+    csv_path = os.environ.get(INDEX_CSV_ENV)
+    if not csv_path:
+        lines.append("Disk index not available: %s is not set." % INDEX_CSV_ENV)
+        return lines
+    rows = _index_csv_rows(csv_path)
+    if rows is None:
+        lines.append("Disk index not available: %s cannot be read." % csv_path)
+        return lines
+    res = _catalog_lookup(rows, p)
+    if res["kind"] == "folder":
+        where = "" if res["root"] == p else " (as %r in the catalog)" % res["root"]
+        lines.append("Disk index: %s is a folder%s: %d files, %s, newest %s."
+                     % (p, where, res["n"], _human_bytes(res["bytes"]),
+                        res["newest"] or "?"))
+    elif res["kind"] == "file":
+        lines.append("Disk index: %s is a file in the catalog: %s, %s."
+                     % (p, _human_bytes(res["tam"]), res["fecha"] or "?"))
+    elif res["kind"] == "same_name":
+        lines.append("Disk index: %s is not in the catalog; %d same-name "
+                     "entr%s (it may have moved):"
+                     % (p, res["total"], "" if res["total"] == 1 else "ies"))
+        for ruta, tam, fecha in res["entries"]:
+            lines.append("- %s  %s  %s" % (ruta, _human_bytes(tam),
+                                           fecha or "?"))
+    else:
+        lines.append("Disk index: %s is not in the catalog." % p)
+    return lines
+
+
+def _library_search_path(db, path):
+    p = _norm_path(path)
+    # Same freshness contract as query mode: refresh first, never fail the
+    # search over a refresh failure (skipped in read-only mode).
+    if not READONLY:
+        try:
+            refresh.refresh(DB_PATH)
+        except Exception as exc:
+            log("refresh failed, searching stale index: %s" % exc)
+    t0 = time.monotonic()
+    con = db.con()
+    sessions = _sessions_under_path(con, p)
+    # Access recorded for the returned sessions (same --touch contract as
+    # query mode); skipped in read-only mode (it would write).
+    if sessions and not READONLY:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for sid, _start, _end, _tema, _nw, _nc in sessions[:PATH_MAX_SESSIONS]:
+            con.execute(
+                "UPDATE cards SET access_count = access_count + 1, "
+                "last_accessed = ? WHERE id = ?",
+                (now.strftime("%Y-%m-%dT%H:%M:%S"), sid))
+        con.commit()
+    lines = _path_report(p, sessions)
+    ms = (time.monotonic() - t0) * 1000
+    return tool_ok("\n".join(lines) + "\n[path: %s, %d sessions, %.1f ms]"
+                   % (p, len(sessions), ms))
 
 
 # ---------------------------------------------------------------- open
@@ -1201,12 +1444,16 @@ def dispatch(method, params, db, cache):
         if name == "library_search":
             query = args.get("query")
             project = args.get("project")
-            if not isinstance(query, str) or not query.strip():
+            path = args.get("path")
+            if path is not None and (not isinstance(path, str)
+                                     or not path.strip()):
+                return tool_error("library_search 'path' must be a non-empty string")
+            if (not isinstance(query, str) or not query.strip()) and path is None:
                 return tool_error("library_search needs a non-empty string 'query'")
             if project is not None and not isinstance(project, str):
                 return tool_error("library_search 'project' must be a string")
             try:
-                return library_search(db, query, project)
+                return library_search(db, query, project, path)
             except Exception as exc:
                 return tool_error("library_search failed: %s" % exc)
         if name == "library_open":
