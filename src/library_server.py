@@ -354,9 +354,12 @@ def library_search(db, query, project, path=None):
     else:
         shown = [_clip_card(l) for l in lines[:SEARCH_MAX_CARDS]]
         omitted = n_results - len(shown)
-    trailer = "[%d results, %d bytes, %.1f ms, project: %s, mode: %s]" % (
+    # Card lines carry local times (search.local_iso); the zone is named
+    # once per answer here, in the trailer.
+    zone = ", %s" % search.zone_note() if lines else ""
+    trailer = "[%d results, %d bytes, %.1f ms, project: %s, mode: %s%s]" % (
         n_results, sum(len(l.encode("utf-8")) for l in shown) + len(shown) - 1,
-        ms, project or "-", mode,
+        ms, project or "-", mode, zone,
     )
     if omitted:
         trailer += " (%d card%s not shown)" % (
@@ -453,22 +456,65 @@ def _index_csv_rows(csv_path):
     return rows
 
 
+def _wrote_or_committed(p, files_json, file_classes_json, n_writes,
+                        n_commits, cwd):
+    """Path-mode "wrote/committed" signal for one session inside p.
+
+    cards.files mixes written and read-only paths (extract.py renders both
+    into one list), so the flag is NOT derived from files alone. cards also
+    stores file_classes, one operation per entry of files ("write" or
+    "read"), plus n_writes (write/edit tool calls) and commit_hashes
+    (n_commits). "yes" only when:
+      a) a file the session wrote or edited (class "write") is inside p, or
+      b) the card has commit hashes AND its cwd is inside p: commit_hashes
+         is a regex over tool results and can quote hashes of OTHER
+         sessions (a library_open outline showing "[branch <sha>]"), so a
+         hash only counts when the session worked inside p, or
+      c) the card carries no per-file classes (older cards: it cannot tell
+         writes from reads). Best available signal: n_writes > 0.
+    When file_classes accounts for every write (count == n_writes) and no
+    write is inside p, the answer is "no" even if the cwd is inside p."""
+    if (n_commits or 0) > 0 and _inside(cwd or "", p):
+        return True                                    # (b)
+    try:
+        fc = json.loads(file_classes_json) if file_classes_json else []
+    except (ValueError, TypeError):
+        fc = []
+    if isinstance(fc, list) and fc:
+        try:
+            fl = json.loads(files_json) if files_json else []
+        except (ValueError, TypeError):
+            fl = []
+        if isinstance(fl, list):
+            for i in range(min(len(fl), len(fc))):
+                if (fc[i] == "write" and isinstance(fl[i], str)
+                        and _inside(fl[i], p)):
+                    return True                        # (a)
+            if sum(1 for x in fc if x == "write") == (n_writes or 0):
+                return False   # every write is accounted for, none inside p
+            # classes present but truncated (files is capped at MAX_FILES):
+            # fall through to the best available signal
+    return (n_writes or 0) > 0                         # (c)
+
+
 def _sessions_under_path(con, p):
     """Cards whose cwd or any touched file is inside p, most recent first
     (end, falling back to start). The SQL LIKE prefilter only narrows the
     scan; every row is verified in Python (cwd component-wise, files as a
-    JSON list), so LIKE wildcards in p never leak into the results."""
+    JSON list), so LIKE wildcards in p never leak into the results. Each
+    hit carries the wrote/committed flag from _wrote_or_committed."""
     like_esc = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = con.execute(
-        "SELECT c.id, c.start, c.end, c.cwd, c.files, c.n_writes, c.n_commits,"
-        " s.tema"
+        "SELECT c.id, c.start, c.end, c.cwd, c.files, c.file_classes,"
+        " c.n_writes, c.n_commits, s.tema"
         " FROM cards c LEFT JOIN session_summary s ON s.card_id = c.id"
         " WHERE c.cwd = ? OR c.cwd LIKE ? ESCAPE '\\' OR c.files LIKE ?"
         " ESCAPE '\\'"
         " ORDER BY COALESCE(c.end, c.start) DESC, c.id",
         (p, like_esc + "/%", "%" + like_esc + "%")).fetchall()
     out = []
-    for sid, start, end, cwd, files, n_writes, n_commits, tema in rows:
+    for (sid, start, end, cwd, files, file_classes,
+         n_writes, n_commits, tema) in rows:
         hit = _inside(cwd or "", p)
         if not hit and files:
             try:
@@ -478,7 +524,9 @@ def _sessions_under_path(con, p):
             hit = isinstance(fl, list) and any(
                 isinstance(f, str) and _inside(f, p) for f in fl)
         if hit:
-            out.append((sid, start, end, tema, n_writes, n_commits))
+            wrote = _wrote_or_committed(p, files, file_classes, n_writes,
+                                        n_commits, cwd)
+            out.append((sid, start, end, tema, wrote))
     return out
 
 
@@ -534,7 +582,9 @@ def _catalog_lookup(rows, p):
 
 
 def _path_report(p, sessions):
-    """Render the path answer: sessions first, then the disk index part."""
+    """Render the path answer: sessions first, then the disk index part.
+    Session dates are the LOCAL date of the UTC card stamp (the zone is
+    named once per answer, in the trailer of _library_search_path)."""
     lines = []
     if not sessions:
         lines.append("Sessions in %s: none" % p)
@@ -544,14 +594,13 @@ def _path_report(p, sessions):
         if len(sessions) > PATH_MAX_SESSIONS:
             head += ", showing %d" % PATH_MAX_SESSIONS
         lines.append(head + "):")
-        for sid, start, end, tema, n_writes, n_commits in shown:
-            date = (start or end or "")[:10] or "?"
+        for sid, start, end, tema, wrote in shown:
+            date = search.local_date(start or end) or "?"
             title = clip(tema or "", PATH_TITLE_CHARS)
             if not title:
                 title = "(no title)"
-            wrote = "yes" if (n_writes or 0) > 0 or (n_commits or 0) > 0 else "no"
             lines.append("- %s  %s  wrote/committed: %s  %s"
-                         % (date, title, wrote, sid))
+                         % (date, title, "yes" if wrote else "no", sid))
     # Disk index part: sessions alone + one line when unavailable.
     csv_path = os.environ.get(INDEX_CSV_ENV)
     if not csv_path:
@@ -599,7 +648,7 @@ def _library_search_path(db, path):
     # query mode); skipped in read-only mode (it would write).
     if sessions and not READONLY:
         now = datetime.datetime.now(datetime.timezone.utc)
-        for sid, _start, _end, _tema, _nw, _nc in sessions[:PATH_MAX_SESSIONS]:
+        for sid, _start, _end, _tema, _wrote in sessions[:PATH_MAX_SESSIONS]:
             con.execute(
                 "UPDATE cards SET access_count = access_count + 1, "
                 "last_accessed = ? WHERE id = ?",
@@ -607,8 +656,10 @@ def _library_search_path(db, path):
         con.commit()
     lines = _path_report(display, sessions)
     ms = (time.monotonic() - t0) * 1000
-    return tool_ok("\n".join(lines) + "\n[path: %s, %d sessions, %.1f ms]"
-                   % (display, len(sessions), ms))
+    # The zone is named once per answer (trailer), never per session line.
+    zone = ", %s" % search.zone_note() if sessions else ""
+    return tool_ok("\n".join(lines) + "\n[path: %s, %d sessions, %.1f ms%s]"
+                   % (display, len(sessions), ms, zone))
 
 
 # ---------------------------------------------------------------- open
@@ -954,8 +1005,9 @@ def library_open(db, sid, query, cache, from_seq=None, at=None):
         return tool_error("session %s has no events" % sid)
 
     header = (
-        "[card] %s  %s -> %s  project=%s  first: %s"
-        % (sid, start, end, project, clip(first_message or "", 100))
+        "[card] %s  %s -> %s  project=%s  first: %s  (%s)"
+        % (sid, search.local_iso(start), search.local_iso(end), project,
+           clip(first_message or "", 100), search.zone_note())
     )
 
     # --- at="end": window ENDS at the last event, extends backwards to the
@@ -1258,10 +1310,13 @@ def library_browse(db, node):
             cards = cards_by_node.get(nid, ())
             info = _browse_card_info(con, cards)
             cards = sorted(cards, key=lambda c: (info[c][0] == "", info[c][0], c))
-            header = "%s (%s) — leaf, %d cards:" % (
-                n["title"], n["path"], len(cards))
+            # Card dates are the LOCAL date of the UTC stamp; the zone is
+            # named once per answer here, in the header.
+            note = " — %s" % search.zone_note() if cards else ""
+            header = "%s (%s) — leaf, %d cards%s:" % (
+                n["title"], n["path"], len(cards), note)
             listing = ["%s  %s  %s" % (
-                c, info[c][0][:10] or "-",
+                c, search.local_date(info[c][0]) or "-",
                 # clip(x, n-1): the ellipsis keeps the total at <= n chars
                 clip(info[c][1] or "(sin resumen)", BROWSE_SUMMARY_CHARS - 1))
                 for c in cards]

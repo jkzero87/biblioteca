@@ -59,6 +59,58 @@ MAX_CANDIDATES = 50
 SNIPPET_CHARS = 80
 SNIPPET_TOKENS = 24
 
+# --- date/time rendering ---------------------------------------------------
+# cards.start/end store UTC ISO stamps ("YYYY-MM-DDTHH:MM:SS", built by
+# extract.py with timezone.utc). Answers render them in the local zone -
+# America/Bogota via zoneinfo, the system local zone as fallback - and the
+# zone is named ONCE per answer (the caller's trailer or header carries the
+# note via zone_note()); lines never repeat it. Ranking (factors) keeps
+# parsing the raw UTC stamps, only rendering is localized.
+LOCAL_ZONE_NAME = "America/Bogota"
+
+
+def _local_tz():
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(LOCAL_ZONE_NAME)
+    except Exception:
+        return None
+
+
+_LOCAL_TZ = _local_tz()
+ZONE_NAME = (LOCAL_ZONE_NAME if _LOCAL_TZ is not None
+             else (time.tzname[0] if time.tzname else "local"))
+
+
+def to_local(iso_str):
+    """UTC ISO stamp -> aware datetime in the local zone; None when the
+    stamp is empty or unparseable."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.datetime.strptime(iso_str, "%Y-%m-%dT%H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(_LOCAL_TZ) if _LOCAL_TZ is not None else dt.astimezone()
+
+
+def local_date(iso_str):
+    """Local YYYY-MM-DD of a UTC stamp; the raw prefix when unparseable."""
+    dt = to_local(iso_str)
+    return dt.strftime("%Y-%m-%d") if dt else (iso_str or "")[:10]
+
+
+def local_iso(iso_str):
+    """Local rendering of a UTC stamp, same shape YYYY-MM-DDTHH:MM:SS."""
+    dt = to_local(iso_str)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") if dt else (iso_str or "")
+
+
+def zone_note():
+    """The once-per-answer note naming the zone times are shown in."""
+    return "times: %s" % ZONE_NAME
+
 BOOST_CLASSES = ("error", "commit", "write")
 
 # cards_fts column -> (fts column index for snippet(), source_map key)
@@ -184,7 +236,7 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     def start_of(sid):
         if sid not in starts:
             row = con.execute("SELECT start FROM cards WHERE id = ?", (sid,)).fetchone()
-            starts[sid] = (row[0] if row else "") or ""
+            starts[sid] = local_iso(row[0] if row else "")
         return starts[sid]
 
     def ranked_rows(table, q, project):
@@ -332,7 +384,8 @@ def main():
     sys.stdout.write(text)
     proj = f", project: {project}" if project else ""
     touch_note = ", touch" if touch else ""
-    print(f"[{n} results, {len(text.encode('utf-8'))} bytes, {ms:.1f} ms, query: {q_used}{proj}{touch_note}, mode={search_mode}]")
+    zone = ", %s" % zone_note() if n else ""
+    print(f"[{n} results, {len(text.encode('utf-8'))} bytes, {ms:.1f} ms, query: {q_used}{proj}{touch_note}, mode={search_mode}{zone}]")
 
 
 if __name__ == "__main__":

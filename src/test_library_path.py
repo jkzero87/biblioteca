@@ -24,6 +24,14 @@ Cases:
  13. "./" relative paths are NOT expanded against the cwd (documented
      behavior: "./demo" matches only cards whose cwd/files are relative
      "demo", never the cwd-absolute equivalent)
+ 14. wrote/committed precision: a READ-ONLY session (file_classes "read",
+     a commit hash it did not make, cwd outside) shows "no"
+ 15. an edit session (a write-class file inside the path) shows "yes"
+ 16. a commit session (commit hashes, cwd inside) shows "yes"; writes
+     accounted for and all outside the path show "no"
+ 17. dates render in the local zone: a 01:00 UTC card shows the previous
+     local day, and the zone is named once per answer (trailer), never
+     per line
 
 Run: .venv/bin/python3 -m pytest -q src/test_library_path.py
 """
@@ -74,16 +82,18 @@ def build_db(path):
     con.close()
 
 
-def add_card(con, sid, start, end, cwd, files=None, n_writes=0,
-             n_commits=0, tema=None, first="fixture session"):
+def add_card(con, sid, start, end, cwd, files=None, file_classes=None,
+             n_writes=0, n_commits=0, tema=None, first="fixture session"):
     con.execute(
         "INSERT INTO cards (id, source, start, end, cwd, first_message,"
-        " files, n_writes, n_commits, access_count, last_accessed, project)"
+        " files, file_classes, n_writes, n_commits, access_count,"
+        " last_accessed, project)"
         " VALUES (:id, 'test', :start, :end, :cwd, :first, :files,"
-        " :n_writes, :n_commits, 0, NULL, NULL)",
+        " :file_classes, :n_writes, :n_commits, 0, NULL, NULL)",
         {"id": sid, "start": start, "end": end, "cwd": cwd, "first": first,
-         "files": json.dumps(files or []), "n_writes": n_writes,
-         "n_commits": n_commits})
+         "files": json.dumps(files or []),
+         "file_classes": json.dumps(file_classes) if file_classes else None,
+         "n_writes": n_writes, "n_commits": n_commits})
     if tema is not None:
         con.execute("INSERT INTO session_summary VALUES (?, ?)", (sid, tema))
     con.execute(
@@ -152,6 +162,8 @@ def test_path_inside_cwd(env):
 
 # --- 2. path inside a touched file (not the cwd) ------------------------
 def test_path_inside_touched_files(env):
+    # No file_classes on this card: it cannot tell writes from reads, so
+    # the best available signal (n_writes > 0) grants the "yes".
     con = sqlite3.connect(env.path)
     add_card(con, "session-files", "2026-12-02T10:00:00", "2026-12-02T11:00:00",
              "/home/fake/other-place",
@@ -162,6 +174,91 @@ def test_path_inside_touched_files(env):
     text = text_of(call(env, {"path": DEMO}))
     assert "session-files" in text
     assert "wrote/committed: yes" in text
+
+
+# --- 14. read-only session is "no" --------------------------------------
+def test_readonly_session_is_no(env):
+    """Regression for the false "wrote/committed: yes": a session that only
+    READ a file inside the path. Its card mixes the read path into files,
+    carries a commit hash it did not make (the regex captured "[mapa-historia
+    555aa64]" from quoted tool output) and its cwd is outside the path:
+    file_classes says "read", n_writes is 0, and the hash does not count
+    because the cwd is not inside p."""
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-reader", "2026-12-10T18:00:00", "2026-12-10T18:30:00",
+             "/home/fake/other-place",
+             files=[DEMO + "/descripciones.txt"], file_classes=["read"],
+             n_writes=0, n_commits=1, tema="Read-only question")
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": DEMO}))
+    line = next(l for l in text.splitlines() if "session-reader" in l)
+    assert "wrote/committed: no" in line, line
+
+
+# --- 15. edit session is "yes" ------------------------------------------
+def test_write_inside_path_is_yes(env):
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-editor", "2026-12-02T10:00:00", "2026-12-02T11:00:00",
+             "/home/fake/other-place",
+             files=[DEMO + "/src/app.py", "/tmp/read-me.txt"],
+             file_classes=["write", "read"], n_writes=1,
+             tema="Edited the demo")
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": DEMO}))
+    assert "- 2026-12-02  Edited the demo  wrote/committed: yes" in text
+
+
+# --- 16. commit session is "yes"; writes outside are "no" ---------------
+def test_commit_cwd_inside_is_yes(env):
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-committer", "2026-12-02T10:00:00",
+             "2026-12-02T11:00:00", DEMO + "/src",
+             tema="Committed inside", n_commits=1)
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": DEMO}))
+    assert "wrote/committed: yes" in text
+
+
+def test_writes_outside_path_are_no(env):
+    """file_classes accounts for every write (1 == n_writes) and the write
+    is outside the path: "no" even though the cwd is inside."""
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-elsewhere", "2026-12-02T10:00:00",
+             "2026-12-02T11:00:00", DEMO,
+             files=["/tmp/app.py"], file_classes=["write"], n_writes=1,
+             tema="Wrote elsewhere")
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": DEMO}))
+    assert ("wrote/committed: no  session-elsewhere") in text
+
+
+# --- 17. local dates, zone once per answer -------------------------------
+def test_utc_card_shows_previous_local_day(env, monkeypatch):
+    """A 01:00 UTC card is 20:00 the PREVIOUS day in America/Bogota: the
+    line shows the previous local day, and the zone is named once (the
+    trailer), never per line."""
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("America/Bogota")
+    except Exception:
+        pytest.skip("zoneinfo/tzdata for America/Bogota unavailable")
+    import search as S
+    monkeypatch.setattr(S, "_LOCAL_TZ", tz)
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-night", "2026-12-11T01:00:00",
+             "2026-12-11T02:00:00", DEMO, tema="Night session")
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": DEMO}))
+    lines = text.splitlines()
+    assert lines[1] == ("- 2026-12-10  Night session  wrote/committed: no"
+                        "  session-night"), lines[1]
+    assert text.count("America/Bogota") == 1
+    assert text.splitlines()[-1].endswith("times: America/Bogota]")
 
 
 # --- 3. component-wise matching -----------------------------------------
