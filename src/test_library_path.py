@@ -18,6 +18,12 @@ Cases:
   9. lazy load: the CSV is read on the first path query only, and re-read
      when its mtime changes
  10. query without path unchanged (same output, same validation errors)
+ 11. "~/..." is expanded against HOME for the sessions query (the answer
+     still shows the path as the user gave it)
+ 12. a trailing slash on a "~/..." path matches too
+ 13. "./" relative paths are NOT expanded against the cwd (documented
+     behavior: "./demo" matches only cards whose cwd/files are relative
+     "demo", never the cwd-absolute equivalent)
 
 Run: .venv/bin/python3 -m pytest -q src/test_library_path.py
 """
@@ -333,6 +339,53 @@ def test_path_mode_ignores_query(env):
     r2 = call(env, {"query": "totally unrelated words", "path": DEMO})
     # identical except the timing field in the trailer
     assert text_of(r1).splitlines()[:-1] == text_of(r2).splitlines()[:-1]
+
+
+# --- 11. "~" is expanded for the sessions query -------------------------
+def test_tilde_expanded_for_matching(env, monkeypatch):
+    # Cards store absolute cwd; "~/..." must be expanded to match them.
+    # HOME is monkeypatched so the expansion is deterministic and invented.
+    monkeypatch.setenv("HOME", "/home/fake")
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-tilde", "2026-12-02T10:00:00", "2026-12-02T11:00:00",
+             DEMO, tema="Tilde match")   # cwd == /home/fake/demo-proj
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": "~/demo-proj"}))
+    assert "session-tilde" in text
+    assert lines_head(text) == "Sessions in ~/demo-proj (1):"
+    # The answer keeps the path the user gave it ("~" is NOT expanded here).
+    assert text.splitlines()[-1].startswith("[path: ~/demo-proj, 1 sessions,")
+
+
+# --- 12. trailing slash on a "~" path ------------------------------------
+def test_tilde_trailing_slash_matches(env, monkeypatch):
+    monkeypatch.setenv("HOME", "/home/fake")
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-slash", "2026-12-02T10:00:00", "2026-12-02T11:00:00",
+             DEMO, tema="Trailing slash")
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": "~/demo-proj/"}))
+    assert "session-slash" in text
+    # trailing slash is stripped from the displayed path too
+    assert lines_head(text) == "Sessions in ~/demo-proj (1):"
+
+
+# --- 13. "./" relative paths are NOT expanded against cwd ---------------
+def test_relative_path_not_expanded_against_cwd(env, monkeypatch):
+    # Documented behavior: "./demo-proj" is normalized to "demo-proj" but is
+    # never resolved against the process cwd, so it does NOT match a card
+    # whose cwd is the absolute /home/fake/demo-proj.
+    monkeypatch.setenv("HOME", "/home/fake")
+    con = sqlite3.connect(env.path)
+    add_card(con, "session-abs", "2026-12-02T10:00:00", "2026-12-02T11:00:00",
+             DEMO, tema="Absolute cwd")
+    con.commit()
+    con.close()
+    text = text_of(call(env, {"path": "./demo-proj"}))
+    assert "session-abs" not in text
+    assert "Sessions in ./demo-proj: none" in text
 
 
 # --- schema ----------------------------------------------------------------

@@ -386,8 +386,23 @@ _INDEX_CSV_CACHE = {}
 
 
 def _norm_path(p):
-    """Strip surrounding space and trailing slashes ("/" kept alone)."""
+    """Strip surrounding space and trailing slashes ("/" kept alone). Used
+    for the displayed path and the catalog lookup: the answer shows the
+    path as the user gave it, "~" is never expanded in the output."""
     p = p.strip()
+    while len(p) > 1 and p.endswith("/"):
+        p = p[:-1]
+    return p
+
+
+def _match_path(p):
+    """Normalize a path for session matching: os.path.expanduser, then
+    os.path.normpath, then strip trailing slashes. Cards store cwd and
+    files as absolute paths, so "~/hdd-indice" must be expanded before
+    matching. Relative paths are normalized but NOT expanded against the
+    cwd ("./demo" -> "demo"), keeping the previous behavior."""
+    p = os.path.expanduser(p.strip())
+    p = os.path.normpath(p)
     while len(p) > 1 and p.endswith("/"):
         p = p[:-1]
     return p
@@ -568,7 +583,8 @@ def _path_report(p, sessions):
 
 
 def _library_search_path(db, path):
-    p = _norm_path(path)
+    display = _norm_path(path)   # shown in the answer, as the user gave it
+    p = _match_path(path)        # expanded/normalized for the sessions query
     # Same freshness contract as query mode: refresh first, never fail the
     # search over a refresh failure (skipped in read-only mode).
     if not READONLY:
@@ -589,10 +605,10 @@ def _library_search_path(db, path):
                 "last_accessed = ? WHERE id = ?",
                 (now.strftime("%Y-%m-%dT%H:%M:%S"), sid))
         con.commit()
-    lines = _path_report(p, sessions)
+    lines = _path_report(display, sessions)
     ms = (time.monotonic() - t0) * 1000
     return tool_ok("\n".join(lines) + "\n[path: %s, %d sessions, %.1f ms]"
-                   % (p, len(sessions), ms))
+                   % (display, len(sessions), ms))
 
 
 # ---------------------------------------------------------------- open
