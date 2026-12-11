@@ -3,7 +3,7 @@
 full index rebuilds keeping the tree, duplicate merging and slug validation.
 
 Run with the tree venv: .venv/bin/python src/test_arbol.py
-Every test uses a temporary database; ~/biblioteca/data/library.db is only copied, never opened for writing.
+Every test uses a temporary database built inside the test (tmp dir); the live library.db is never read.
 """
 import json
 import os
@@ -543,27 +543,59 @@ def _stub_classify_fail(ficha, hints, allowed, desc, log):
     return None, "stub: el modelo no eligió hoja"
 
 
-@unittest.skipUnless(os.path.exists(REAL_DB), "needs library.db")
 class ArbolUpdateTest(unittest.TestCase):
-    """arbol_update on a copy of the real db, with the model stages stubbed: no server, no embedding model.
+    """arbol_update on a fixture db built inside the test, with the model stages stubbed: no server, no embedding
+    model, no live data. The fixture is a small sound tree (root 'raiz', leaves 'alfa' and 'beta' with four cards
+    each) tagged with the tree's embedding model; every card has a deterministic stub vector and a summary.
 
     Unlinked cards get linked to existing leaves (never a new node) and a second run is a no-op.
     """
 
     def setUp(self):
+        from unittest import mock
         import arbol_update  # noqa: F401  (import here: pulls tnt modules, keeps collection cheap)
         self.arbol_update = arbol_update
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
-        self.copy = os.path.join(d, "library.db")
-        src = sqlite3.connect("file:%s?mode=ro" % REAL_DB, uri=True)
-        dst = sqlite3.connect(self.copy)
-        src.backup(dst)
-        src.close()
-        dst.close()
-        self.con = sqlite3.connect(self.copy, isolation_level=None)
+        # The run's log lines go to a temp file, never to data/arbol_update.log.
+        self.log_path = os.path.join(d, "arbol_update.log")
+        patcher = mock.patch.object(arbol_update, "ARBOL_LOG", self.log_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.db = os.path.join(d, "library.db")
+        self.con = self._fixture_db(os.path.join(d, "library.db"))
         self.addCleanup(self.con.close)
-        self.args = ["--db", self.copy, "--dir", d, "--config", os.path.join(ROOT, "config")]
+        self.args = ["--db", self.db, "--dir", d, "--config", os.path.join(ROOT, "config")]
+
+    def _fixture_db(self, path):
+        """A small stored tree: root + two leaves, eight cards linked four per leaf, each card with a vector
+        (the deterministic stub) and a summary; a leaf centroid is the unit mean of its cards' vectors."""
+        import numpy as np
+        rev = self.arbol_update.model_revision(self.arbol_update.MODEL)
+        con = sqlite3.connect(path, isolation_level=None)
+        con.execute("CREATE TABLE cards (id TEXT PRIMARY KEY, start TEXT, first_message TEXT)")
+        for i in range(8):
+            con.execute("INSERT INTO cards VALUES (?, ?, '')", ("c%02d" % i, "2026-12-%02d" % (i + 1)))
+        arbol_store.up(con)
+        for nid, parent, depth, slug in ((0, None, 0, "raiz"), (1, 0, 1, "alfa"), (2, 0, 1, "beta")):
+            con.execute("INSERT INTO nodes (id, parent_id, slug, title, description, depth, created_at, updated_at,"
+                        " embedding_model, embedding_model_revision, name_source) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (nid, parent, slug, "t", "d", depth, "x", "x", self.arbol_update.MODEL, rev, "rule"))
+        for i in range(8):
+            cid = "c%02d" % i
+            leaf = 1 if i < 4 else 2
+            con.execute("INSERT INTO card_node (card_id, node_id, assign_source) VALUES (?, ?, 'llm')", (cid, leaf))
+            con.execute("INSERT INTO card_embedding (card_id, model, revision, vector) VALUES (?,?,?,?)",
+                        (cid, self.arbol_update.MODEL, rev, _stub_vector(cid).astype("<f4").tobytes()))
+            con.execute("INSERT INTO session_summary (card_id, tema, proyecto, que_se_hizo, entidades, tipo,"
+                        " confianza, signals, source, model, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (cid, "t", "ninguno", "nada", "[]", "trabajo", 1.0, "{}", "llm", "m",
+                         "2026-01-01T00:00:00+00:00"))
+        for leaf, ids in ((1, range(4)), (2, range(4, 8))):
+            mean = np.mean([_stub_vector("c%02d" % i) for i in ids], axis=0)
+            centroid = mean / float(np.linalg.norm(mean))
+            con.execute("UPDATE nodes SET centroid = ? WHERE id = ?", (centroid.astype("<f4").tobytes(), leaf))
+        return con
 
     def unlink_two_cards(self):
         """Simulate two freshly arrived cards: linked canonical cards removed from card_node/embedding/summary."""
@@ -574,7 +606,7 @@ class ArbolUpdateTest(unittest.TestCase):
             " WHERE cn.card_id NOT IN (SELECT card_id FROM card_merge)"
             "   AND cn.card_id NOT IN (SELECT canonical_id FROM card_merge)"
             " ORDER BY cn.card_id LIMIT 2").fetchall()
-        self.assertEqual(len(rows), 2, "the real db needs two unlinkable canonical cards")
+        self.assertEqual(len(rows), 2, "the fixture needs two unlinkable canonical cards")
         ids = [r[0] for r in rows]
         for cid in ids:
             self.con.execute("DELETE FROM card_node WHERE card_id = ?", (cid,))
@@ -704,18 +736,25 @@ class SkipUnembeddedTest(unittest.TestCase):
 
 
 class StoredTreeTest(unittest.TestCase):
+    """The built tree (data/arbol/tree_v6.json, a build artifact) stores cleanly into a fresh database.
+
+    The fixture's cards are exactly the tree's cards (linked and merged), so integrity is deterministic and
+    independent of the live library.db.
+    """
+
+    @unittest.skipUnless(os.path.exists(TREE), "needs data/arbol/tree_v6.json")
     def test_built_tree_stores_cleanly_on_a_copy(self):
+        tree = json.load(open(TREE))
+        cards = set()
+        for n in tree["nodes"]:
+            cards.update(n["cards"])
+            cards.update(m["card"] for m in n.get("merges", []))
         d = tempfile.mkdtemp()
         try:
-            copy = os.path.join(d, "library.db")
-            src = sqlite3.connect("file:%s?mode=ro" % REAL_DB, uri=True)
-            dst = sqlite3.connect(copy)
-            src.backup(dst)
-            src.close()
-            dst.close()
-            con = sqlite3.connect(copy, isolation_level=None)
-            while arbol_store.down(con):
-                pass
+            con = sqlite3.connect(os.path.join(d, "library.db"), isolation_level=None)
+            con.execute("CREATE TABLE cards (id TEXT PRIMARY KEY, first_message TEXT)")
+            for card in sorted(cards):
+                con.execute("INSERT INTO cards VALUES (?, '')", (card,))
             arbol_store.up(con)
             arbol_store.store(con, TREE, replace=False)
             self.assertEqual(arbol_store.integrity(con), [])
