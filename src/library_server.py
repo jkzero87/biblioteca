@@ -65,6 +65,19 @@ READONLY = os.environ.get("BIBLIOTECA_READONLY") == "1"
 ARBOL_UPDATE_MAX_CARDS = 20
 ARBOL_UPDATE_TIMEOUT_S = 3600  # generous: ~7 s/card x cap + embeddings
 ARBOL_UPDATE_LOCK = os.path.join(ROOT, "data", "arbol_update.lock")
+# Same file src/arbol_update.py logs to: one result line per run (start time,
+# rc, linked count or exception text), so failures survive beyond stderr.
+ARBOL_UPDATE_LOG = os.path.join(ROOT, "data", "arbol_update.log")
+
+
+def _append_arbol_log(line):
+    """Append one line to data/arbol_update.log; a log-file error never
+    touches the server (the stderr log line is the contract)."""
+    try:
+        with open(ARBOL_UPDATE_LOG, "a") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
 
 # Token budget, measured in Phase 4 step 3 against llama-server /tokenize
 # (5 real Phase 3 queries): worst open 7788 chars / 2793 tokens.
@@ -1109,15 +1122,20 @@ def _run_arbol_update(log_fn=None):
         except subprocess.TimeoutExpired:
             log_fn("arbol_update: failed: timed out after %ds, killed"
                    % ARBOL_UPDATE_TIMEOUT_S)
+            _append_arbol_log("%s arbol_update: rc=timeout: timed out after %ds, killed"
+                              % (started, ARBOL_UPDATE_TIMEOUT_S))
             return
         except OSError as exc:
             log_fn("arbol_update: failed: %s" % exc)
+            _append_arbol_log("%s arbol_update: rc=error: %s" % (started, exc))
             return
         secs = time.monotonic() - t0
         if proc.returncode != 0:
             tail = [l for l in proc.stderr.splitlines() if l.strip()]
             log_fn("arbol_update: failed (rc=%d): %s"
                    % (proc.returncode, clip(tail[-1], 200) if tail else "no stderr"))
+            _append_arbol_log("%s arbol_update: rc=%d: %s"
+                              % (started, proc.returncode, clip(tail[-1], 200) if tail else "no stderr"))
             return
         stats = _last_json_line(proc.stdout) or {}
         processed = stats.get("linked", stats.get("new_cards", 0))
@@ -1125,6 +1143,8 @@ def _run_arbol_update(log_fn=None):
         review = len(stats.get("needs_review") or [])
         log_fn("arbol_update: done: %d cards in %.1fs, %d failures, %d to review"
                % (processed, secs, problems, review))
+        _append_arbol_log("%s arbol_update: rc=0: linked=%d, skipped=%d"
+                          % (started, processed, stats.get("skipped", 0)))
         pending = stats.get("pending")
         if isinstance(pending, int) and pending > ARBOL_UPDATE_MAX_CARDS:
             log_fn("arbol_update: WARNING: %d cards pending, full rebuild "
@@ -1140,6 +1160,8 @@ def _safe_arbol_update():
         _run_arbol_update()
     except Exception as exc:
         log("arbol_update: unexpected error: %s" % exc)
+        _append_arbol_log("%s arbol_update: exception: %s"
+                          % (datetime.datetime.now().astimezone().isoformat(timespec="seconds"), exc))
 
 
 def start_arbol_update():
