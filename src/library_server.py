@@ -1421,9 +1421,9 @@ def dispatch(method, params, db, cache):
         requested = params.get("protocolVersion")
         version = requested if requested in SUPPORTED_VERSIONS else DEFAULT_VERSION
         instructions = (
-            "Persistent memory of past sessions. Call library_search(query) "
-            "when the user's request mentions a project, tool, path or problem "
-            "that may have come up before; call library_open(id) to read a card. "
+            "Persistent memory of past sessions. Call library_search(path) "
+            "when the request is about a folder or file, and library_search(query) "
+            "for topics, tools or problems; call library_open(id) to read a card. "
             "Use the library tools, not MCP resources: this server exposes no resources."
         )
         if READONLY:
