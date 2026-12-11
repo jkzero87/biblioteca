@@ -94,6 +94,9 @@ def build_shadow(tmp, fake_update):
 def spawn(tmp):
     env = dict(os.environ)
     env.pop("BIBLIOTECA_READONLY", None)
+    # 2026-12-10: the startup tree update is opt-in; these tests exercise
+    # the update path, so they opt in explicitly.
+    env["BIBLIOTECA_ARBOL_AUTOUPDATE"] = "1"
     return subprocess.Popen(
         [sys.executable, os.path.join(tmp, "src", "library_server.py")],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,

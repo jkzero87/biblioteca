@@ -1285,10 +1285,11 @@ def main():
         except Exception as exc:
             log("refresh failed at startup: %s" % exc)
         _write_server_status()
-        # Automatic tree update: background daemon thread; the server
-        # answers tool calls without waiting for it (skipped in read-only
-        # mode, which never writes).
-        start_arbol_update()
+        # Automatic tree update: OFF by default (2026-12-10, fast by default).
+        # Opt in with BIBLIOTECA_ARBOL_AUTOUPDATE=1. The manual command still
+        # works: .venv/bin/python src/arbol_update.py (skipped in read-only mode).
+        if os.environ.get("BIBLIOTECA_ARBOL_AUTOUPDATE") == "1":
+            start_arbol_update()
     db = Db(DB_PATH)
     cache = collections.OrderedDict()
     log("starting (db %s)" % DB_PATH)
