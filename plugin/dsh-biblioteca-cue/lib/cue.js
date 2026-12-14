@@ -315,3 +315,29 @@ export function cueSource(cues) {
     })),
   };
 }
+
+/** Source kind of the injected place-map messages; also the key the once-per-session check reads back from the log. */
+export const MAPA_SOURCE_KIND = "biblioteca-mapa";
+
+/**
+ * Logged source of an injected place-map message: a `notice` with a one-line summary and the map's size and cost.
+ * @param {string} text - the map text that was appended.
+ * @param {number} ms - how long the map command took.
+ * @returns {{kind: string, form: "notice", summary: string, chars: number, ms: number}} the source.
+ */
+export function mapaSource(text, ms) {
+  return { kind: MAPA_SOURCE_KIND, form: "notice", summary: "place map", chars: text.length, ms };
+}
+
+/**
+ * Whether a place map was already injected in a session, read from its logged mapa messages.
+ * @param {Iterable<object>} events - the session's logged events.
+ * @returns {boolean} true when any logged user message carries the `biblioteca-mapa` source kind.
+ */
+export function mapaAlreadyInjected(events) {
+  for (const event of events) {
+    if (event?.type !== "user/message" || event.data?.source?.kind !== MAPA_SOURCE_KIND) continue;
+    return true;
+  }
+  return false;
+}

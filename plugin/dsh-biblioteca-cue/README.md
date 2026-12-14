@@ -24,6 +24,24 @@ On the first step of every turn, an `agent/pre-step` hook (the mechanism dsh-rec
 
 A relative `dbPath`, a non-positive `minIdf`, a bad `maxCuesPerTurn` or an unreadable database fails at load.
 
+## Place map (optional)
+
+When `mapaNow` is set, the first step of a session also runs `ses mapa-now --cwd <workspace> --budget <budget>` and appends its stdout, once per session, as one more logged `user/message` (`source.kind: "biblioteca-mapa"`), before the cue message. The map does not depend on the user text. Absent, the feature is off. A run that fails or times out only logs `biblioteca-cue: mapa-now failed (...)`; the turn continues without the map.
+
+```yaml
+- id: biblioteca-cue
+  name: dsh-biblioteca-cue
+  config:
+    dbPath: /home/jkzero/biblioteca/data/library.db
+    minIdf: 5.0
+    mapaNow:
+      bin: /home/jkzero/rust-lab/target/release/ses   # absolute, required when mapaNow is present
+      budget: 150                                     # positive integer, default 150
+      timeoutMs: 1000                                 # positive integer, default 1000
+```
+
+A `mapaNow` without an absolute `bin`, or with a non-positive `budget` or `timeoutMs`, fails at load.
+
 ## Dry run
 
 `node tools/dry_run.mjs --min-idf 4.0,5.0 --until 2026-11-23T13:31:00` runs the same selection over the Desktop session logs since 2026-11-08, read-only, and prints cue counts and examples.

@@ -1,12 +1,13 @@
 // @deepseek-ai/dsh-llm resolves to test/stub-dsh-llm (devDependency); run `npm install` once before `npm test`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { apply, resolveConfig } from "../lib/index.js";
+import { MAPA_SOURCE_KIND, mapaAlreadyInjected } from "../lib/cue.js";
 
 function writeDb(path, cards) {
   const db = new DatabaseSync(path);
@@ -21,13 +22,14 @@ function writeDb(path, cards) {
   db.close();
 }
 
-function harness(config) {
+function harness(config, workingDirectory) {
   const listeners = {};
   const logs = [];
   const ctx = {
     on: (event, fn) => { listeners[event] = fn; },
     logger: { info: (m) => logs.push(m), warn: (m) => logs.push(`WARN ${m}`) },
   };
+  if (workingDirectory !== undefined) ctx.workingDirectory = { get: () => workingDirectory };
   apply(ctx, config);
   return { preStep: listeners["agent/pre-step"], logs };
 }
@@ -89,6 +91,90 @@ test("hook: rejected decisions and steps without user text pass through unchange
     assert.deepEqual(await preStep({ agent, step: 1, signal }, async () => ({ kind: "reject" })), { kind: "reject" });
     const injected = { role: "user", source: { kind: "time-context" }, content: [{ type: "text", text: "imgproxy" }] };
     assert.equal((await preStep({ agent, step: 1, signal }, enter([injected]))).messages.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config: mapaNow is optional; when present it needs an absolute bin and defaults budget 150 / timeoutMs 1000", () => {
+  assert.equal(resolveConfig({ dbPath: "/x.db", minIdf: 1 }).mapaNow, null);
+  assert.throws(() => resolveConfig({ dbPath: "/x.db", minIdf: 1, mapaNow: { bin: "ses" } }), /mapaNow\.bin/);
+  assert.throws(() => resolveConfig({ dbPath: "/x.db", minIdf: 1, mapaNow: { bin: "/x/ses", budget: 0 } }), /budget/);
+  assert.throws(() => resolveConfig({ dbPath: "/x.db", minIdf: 1, mapaNow: { bin: "/x/ses", timeoutMs: -1 } }), /timeoutMs/);
+  assert.deepEqual(resolveConfig({ dbPath: "/x.db", minIdf: 1, mapaNow: { bin: "/x/ses" } }).mapaNow,
+    { bin: "/x/ses", budget: 150, timeoutMs: 1000 });
+});
+
+test("mapaAlreadyInjected: true only for a logged biblioteca-mapa message", () => {
+  const mapaEvent = { type: "user/message", data: { source: { kind: MAPA_SOURCE_KIND } } };
+  const cueEvent = { type: "user/message", data: { source: { kind: "biblioteca-cue", cues: [] } } };
+  assert.equal(mapaAlreadyInjected([]), false);
+  assert.equal(mapaAlreadyInjected([cueEvent]), false);
+  assert.equal(mapaAlreadyInjected([cueEvent, mapaEvent]), true);
+});
+
+test("hook with mapaNow: injects the map once per session on step 1, and a failed run only warns", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cue-"));
+  try {
+    const db = join(dir, "library.db");
+    writeDb(db, [["session-a", "2026-10-23T20:39:51", "imgproxy", "/home/jkzero/imgproxy/main.rs"]]);
+    const bin = join(dir, "fake-map");
+    writeFileSync(bin, "#!/bin/sh\nprintf 'Files you worked on before in %s:\\nsrc/: a.py\\n' \"$3\"\n");
+    chmodSync(bin, 0o755);
+    const badBin = join(dir, "bad-map");
+    writeFileSync(badBin, "#!/bin/sh\nexit 1\n");
+    chmodSync(badBin, 0o755);
+    const { preStep, logs } = harness({ dbPath: db, minIdf: 1.0, mapaNow: { bin } }, "/work");
+    const fresh = () => ({ session: { id: "session-now", snapshotEvents: () => [] } });
+    const signal = new AbortController().signal;
+    const text = "qwertyuiop"; // no cues in the index: only the map can be appended
+
+    const out = await preStep({ agent: fresh(), step: 1, signal }, enter([userMessage(text)]));
+    assert.equal(out.messages.length, 2);
+    assert.equal(out.messages[1].source.kind, "biblioteca-mapa");
+    assert.equal(out.messages[1].content[0].text, "Files you worked on before in /work:\nsrc/: a.py");
+    assert.ok(logs.some((l) => l.includes("biblioteca-cue: mapa session-now")));
+
+    // the map does not depend on the user text being non-empty
+    const empty = await preStep({ agent: fresh(), step: 1, signal }, enter([userMessage("")]));
+    assert.equal(empty.messages.length, 2);
+    assert.equal(empty.messages[1].source.kind, "biblioteca-mapa");
+
+    // a session whose log already holds a map is not injected again
+    const logged = { session: { id: "session-now", snapshotEvents: () => [{ type: "user/message", data: out.messages[1] }] } };
+    const once = await preStep({ agent: logged, step: 1, signal }, enter([userMessage(text)]));
+    assert.equal(once.messages.length, 1);
+
+    // later steps pass through unchanged
+    const later = await preStep({ agent: fresh(), step: 2, signal }, enter([userMessage(text)]));
+    assert.equal(later.messages.length, 1);
+
+    // a failing binary: no map, no throw, a warning
+    const failing = harness({ dbPath: db, minIdf: 1.0, mapaNow: { bin: badBin } }, "/work");
+    const errOut = await failing.preStep({ agent: fresh(), step: 1, signal }, enter([userMessage(text)]));
+    assert.equal(errOut.messages.length, 1);
+    assert.ok(failing.logs.some((l) => l.startsWith("WARN") && l.includes("mapa-now failed")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hook without mapaNow: messages are identical to before (no map, no regression)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cue-"));
+  try {
+    const db = join(dir, "library.db");
+    writeDb(db, [
+      ["session-a", "2026-10-23T20:39:51", "cargo build -p imgproxy", "/home/jkzero/imgproxy/main.rs"],
+      ["session-b", "2026-11-07T02:02:26", "adb shell gamenative", "/home/jkzero/gamenative/logcat.log"],
+      ["session-c", "2026-11-07T02:02:26", "ls", "/home/jkzero/ls.txt"],
+    ]);
+    const { preStep, logs } = harness({ dbPath: db, minIdf: 1.0 });
+    const agent = { session: { id: "session-now", snapshotEvents: () => [] } };
+    const signal = new AbortController().signal;
+    const out = await preStep({ agent, step: 1, signal }, enter([userMessage("arregla imgproxy/convert.rs y gamenative/logcat.log")]));
+    assert.equal(out.messages.length, 2);
+    assert.equal(out.messages[1].source.kind, "biblioteca-cue");
+    assert.ok(!logs.some((l) => l.includes("mapa")));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
