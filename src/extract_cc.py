@@ -35,7 +35,9 @@ Card fields (same as dsh):
                       same output format as dsh (extract.format_card_time)
   cwd              <- cwd of the first user line
   first_message    <- first REAL HUMAN prompt text, [:300]; harness text
-                      (extract.HARNESS_PREFIXES) is never the user, like dsh
+                      (extract.HARNESS_PREFIXES) is never the user, like dsh;
+                      pasted-content wrapper tags stripped, inner text stays
+                      (strip_paste_wrappers, task 9.3)
   last_answer      <- per REAL HUMAN turn, the latest assistant text (text
                       blocks only, never sidechain), strip_result_echoes,
                       then cap_turn_answer + join_turn_answers (dsh rules)
@@ -56,6 +58,7 @@ Usage:
 import datetime
 import json
 import os
+import re
 import sys
 from collections import OrderedDict
 
@@ -82,6 +85,23 @@ DEFAULT_CC_ROOT = os.path.expanduser("~/.claude/projects")
 CC_WRITE_TOOLS = {"Edit": "file_path", "Write": "file_path",
                   "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 CC_READ_TOOLS = {"Read": "file_path"}
+
+# Claude Code wraps pasted content in <pasted_content id="..."> ... </...>
+# tags (probed 2026-12-14: 1188 occurrences in the real logs, always the
+# id-attribute form or bare). first_message keeps the inner text, never the
+# wrapper tags (task 9.3).
+PASTE_TAG_RE = re.compile(r"<\/?pasted_content[^>]*>")
+
+
+def strip_paste_wrappers(text):
+    """Remove pasted-content wrapper tags (task 9.3): <pasted_content ...>
+    and </pasted_content ...> (with or without the id attribute), plus the
+    leading blank lines around them. The inner text stays."""
+    text = PASTE_TAG_RE.sub("", text)
+    lines = text.split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines)
 
 
 def cc_root():
@@ -236,9 +256,11 @@ def extract_cc_card(path):
                         text = text_of(m.get("content")) if isinstance(m, dict) else ""
                         # harness text (HARNESS_PREFIXES) is never the user,
                         # and an empty text says nothing: neither fills
-                        # first_message; the next non-empty prompt does
+                        # first_message; the next non-empty prompt does.
+                        # Pasted-content wrapper tags are stripped, the
+                        # inner text stays (task 9.3)
                         if text.strip() and not starts_with_harness_prefix(text):
-                            card["first_message"] = text[:300]
+                            card["first_message"] = strip_paste_wrappers(text)[:300]
                 elif kind == "tool_result":
                     m = ev.get("message")
                     content = m.get("content") if isinstance(m, dict) else None

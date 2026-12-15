@@ -48,6 +48,7 @@ import sqlite3
 import sys
 
 import extract
+import extract_cc
 
 HOME = os.path.expanduser("~")
 SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__"}
@@ -391,29 +392,38 @@ def carry_tree(con, old_path):
 
 
 def seed_indexed_logs(con):
-    """Fill indexed_logs from the cards in this db; return (seeded, no_live_log).
+    """Fill indexed_logs from the cards in this db; return
+    (seeded, cc_seeded, no_live_log).
 
     A rebuild used to leave indexed_logs empty, so the server's pre-search
     refresh found no record for any log and re-indexed all ~701 of them in
     one library_search call (2026-12-14: over the 10 s tool timeout).
     refresh() re-indexes a log when its path is missing from indexed_logs or
     its size/mtime differ (src/refresh.py:136-143), against the paths of
-    extract.find_logs(extract.DEFAULT_ROOT, []): the same discovery is used
-    here, so the seeded paths are exactly the ones refresh() compares. One
-    row per card whose log is on disk: path = card source, session_id = card
-    id, size/mtime = os.stat now, indexed_at = now (same UTC format as
-    refresh). The schema is refresh.INDEXED_SCHEMA, never duplicated;
-    refresh is imported lazily because refresh imports build_index at module
-    level (a top-level import here would be circular).
+    extract.find_logs(extract.DEFAULT_ROOT, []) and extract_cc.find_cc_logs():
+    the same discovery is used here, so the seeded paths are exactly the ones
+    refresh() compares. One row per card whose log is on disk: path = card
+    source, session_id = card id, size/mtime = os.stat now, indexed_at = now
+    (same UTC format as refresh). Claude Code logs are seeded too (task 9.3):
+    one row per live log from extract_cc.find_cc_logs() whose card
+    ("claude-code-" + the file stem) is in this db — without it the first
+    live search after a rebuild would re-index all 81 CC logs at once. The
+    schema is refresh.INDEXED_SCHEMA, never duplicated; refresh is imported
+    lazily because refresh imports build_index at module level (a top-level
+    import here would be circular).
     """
     import refresh  # lazy: refresh imports build_index (circular at top level)
 
     logs = set(extract.find_logs(extract.DEFAULT_ROOT, []))
+    cc_logs = extract_cc.find_cc_logs()
+    cc_paths = set(cc_logs)
     con.execute(refresh.INDEXED_SCHEMA)
     now = datetime.datetime.now(datetime.timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ")
-    seeded = no_live_log = 0
+    seeded = cc_seeded = no_live_log = 0
     for sid, source in con.execute("SELECT id, source FROM cards"):
+        if source in cc_paths:
+            continue  # CC cards: seeded in the file-driven pass below
         if not source or source not in logs:
             no_live_log += 1
             continue
@@ -425,11 +435,23 @@ def seed_indexed_logs(con):
         con.execute("INSERT OR REPLACE INTO indexed_logs VALUES (?,?,?,?,?)",
                     (source, sid, st.st_size, st.st_mtime, now))
         seeded += 1
+    card_ids = set(sid for (sid,) in con.execute("SELECT id FROM cards"))
+    for path in cc_logs:
+        cid = "claude-code-" + os.path.splitext(os.path.basename(path))[0]
+        if cid not in card_ids:
+            continue  # a live log without a card: refresh indexes it live
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        con.execute("INSERT OR REPLACE INTO indexed_logs VALUES (?,?,?,?,?)",
+                    (path, cid, st.st_size, st.st_mtime, now))
+        cc_seeded += 1
     # Commit here, not in main(): the inserts run in an implicit transaction
     # that a bare con.close() would roll back (carry_tree only commits when
     # an old db exists, so main() has no commit between seeding and close).
     con.commit()
-    return seeded, no_live_log
+    return seeded, cc_seeded, no_live_log
 
 
 def main():
@@ -495,7 +517,7 @@ def main():
     # Carry the topic-tree tables (renamed from `kept` so it cannot clash
     # with the preserved-cards variables above).
     tree_kept = carry_tree(con, db_path)
-    seeded, no_live_log = seed_indexed_logs(con)
+    seeded, cc_seeded, no_live_log = seed_indexed_logs(con)
     con.close()
     os.replace(tmp, db_path)
     if tree_kept:
@@ -504,7 +526,7 @@ def main():
     orphans = project_counts.get("orphan", 0)
     top = sorted(project_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     print(f"db: {db_path}  cards: {len(cards)}  size: {size} bytes")
-    print(f"indexed_logs: {seeded} rows seeded "
+    print(f"indexed_logs: {seeded} dsh + {cc_seeded} claude-code rows seeded "
           f"({no_live_log} cards without a live log)")
     print(f"repos scanned: {len(repos)}  orphan cards: {orphans}")
     for p, n in top:

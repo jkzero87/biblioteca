@@ -24,6 +24,8 @@ tests (hermetic: temp dirs, never touches data/):
   5. find_cc_logs: *.jsonl directly inside each project folder (one level);
      deeper .jsonl files are counted and reported on stderr, never indexed;
      a missing root is skipped silently.
+  6. first_message strips pasted-content wrapper tags (task 9.3): the inner
+     text stays, leading blank lines around the tags go.
 
 Run: python3 -m pytest src/test_extract_cc.py -q
      python3 src/test_extract_cc.py
@@ -200,6 +202,28 @@ def test_last_answer_two_turns_joined_echoes_stripped():
 
 # --- 4. id and source -------------------------------------------------------
 
+def test_first_message_paste_wrapper_tags_stripped():
+    """Task 9.3: pasted-content wrapper tags never reach first_message —
+    the inner text stays. Real logs carry <pasted_content id="..."> ...
+    </pasted_content id="..."> (1188 occurrences, probed 2026-12-14); the
+    bare <pasted_content> form also occurs. Leading blank lines around the
+    tags go too."""
+    text = ('\n\n<pasted_content id="401b">\n'
+            'HILO B — confirm the runner before step 2.\n'
+            'Formato: lo hecho / lo bloqueado.\n'
+            '</pasted_content id="401b">\n')
+    lines = [_user(text), _assistant([_text("ok")])]
+    with tempfile.TemporaryDirectory() as d:
+        card = extract_cc.extract_cc_card(_fixture(d, lines))
+    fm = card["first_message"]
+    assert "pasted_content" not in fm, fm
+    assert fm == ("HILO B — confirm the runner before step 2.\n"
+                  "Formato: lo hecho / lo bloqueado.\n\n"), fm
+    # the bare-tag form: same rule (helper level)
+    assert extract_cc.strip_paste_wrappers(
+        "a<pasted_content>b</pasted_content>c") == "abc"
+
+
 def test_id_prefix_and_source_is_path():
     """id = 'claude-code-' + the file stem (the sessionId stays OUT of the
     id: two files can share one sessionId and a duplicate id crashes
@@ -295,6 +319,7 @@ def test_find_cc_logs_one_level_and_deeper_count():
 
 def main():
     tests = [test_first_message_only_real_human_prompt,
+             test_first_message_paste_wrapper_tags_stripped,
              test_files_and_bash_commands_follow_dsh_rules,
              test_last_answer_two_turns_joined_echoes_stripped,
              test_id_prefix_and_source_is_path,

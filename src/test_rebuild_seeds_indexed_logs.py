@@ -14,7 +14,11 @@ These tests pin it end to end on fixture logs:
      size/mtime = os.stat of the log;
   2. refresh() right after the rebuild re-indexes 0 logs (nothing changed);
   3. appending a line to one log makes refresh() re-index exactly 1 and
-     update that row.
+     update that row;
+  4. task 9.3: a temp CC root with two logs is seeded too — after extract +
+     build_index, indexed_logs has 2 claude-code rows and an immediate
+     refresh() re-indexes 0 logs (before the fix the first live search would
+     re-index all 81 real CC logs at once).
 
 Hermetic: fixture logs and a fake db in a temp directory; never touches
 data/library.db.
@@ -142,3 +146,88 @@ def test_rebuild_seeds_indexed_logs(monkeypatch):
     assert row == (st.st_size, st.st_mtime), row
     assert con.execute("SELECT COUNT(*) FROM indexed_logs").fetchone()[0] == 2
     con.close()
+
+
+def cc_user_line(text, ts, session_id="fixture-session"):
+    """One type=='user' line (Claude Code log shape, extract_cc)."""
+    return json.dumps({"type": "user", "timestamp": ts,
+                       "cwd": "/tmp/fixtures-proj", "sessionId": session_id,
+                       "isSidechain": False,
+                       "message": {"role": "user", "content": text}})
+
+
+def test_rebuild_seeds_indexed_logs_for_claude_code(monkeypatch):
+    """Task 9.3: the rebuild seeds indexed_logs for Claude Code logs too.
+
+    Before the fix, seed_indexed_logs walked extract.find_logs (dsh) only,
+    so the first live search after a rebuild + server restart re-indexed all
+    81 CC logs in one call (the 10 s tool timeout of 2026-12-14 20:10).
+    A temp CC root with two logs: after extract.main + build_index,
+    indexed_logs has one row per CC log (path = the log path refresh
+    compares, session_id = the card id "claude-code-" + the file stem,
+    size/mtime = os.stat of the log) and an immediate refresh.refresh(db)
+    re-indexes 0 logs.
+    """
+    tmp = tempfile.mkdtemp(prefix="libtest-seedcc-")
+    cc_root = os.path.join(tmp, "cc-projects")
+    proj = os.path.join(cc_root, "--tmp-fixtures--")
+    os.makedirs(proj)
+    stems = ["aaaa1111-0000-1111-2222-333344445555",
+             "bbbb2222-0000-1111-2222-333344445555"]
+    paths = []
+    for i, stem in enumerate(stems):
+        path = os.path.join(proj, stem + ".jsonl")
+        lines = [cc_user_line("fixture prompt %d" % i,
+                              "2026-12-14T10:00:00Z"),
+                 json.dumps({"type": "assistant",
+                             "timestamp": "2026-12-14T10:00:01Z",
+                             "cwd": "/tmp/fixtures-proj",
+                             "sessionId": "fixture-session",
+                             "isSidechain": False,
+                             "message": {"role": "assistant",
+                                         "content": [{"type": "text",
+                                                      "text": "ok"}]}})]
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        paths.append(path)
+
+    # an empty dsh root: the rebuild sees ONLY the CC logs
+    dsh_root = os.path.join(tmp, "sessions")
+    os.makedirs(dsh_root)
+    # refresh() and seed_indexed_logs() discover dsh logs through
+    # extract.DEFAULT_ROOT and CC logs through BIBLIOTECA_CC_ROOT (conftest
+    # points it at an empty dir); this test needs its own root, and the
+    # git-repos scan stays out of the test (same patches as the dsh test).
+    monkeypatch.setattr(extract, "DEFAULT_ROOT", dsh_root)
+    monkeypatch.setattr(build_index, "find_git_repos", lambda: [])
+    monkeypatch.setenv("BIBLIOTECA_CC_ROOT", cc_root)
+
+    # the README rebuild, on the fixtures: extract then build_index
+    cards_jsonl = os.path.join(tmp, "cards.jsonl")
+    db = os.path.join(tmp, "library.db")
+    argv = sys.argv
+    sys.argv = ["extract.py", "--root", dsh_root, "--out", cards_jsonl]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            extract.main()
+        sys.argv = ["build_index.py", "--cards", cards_jsonl, "--db", db]
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_index.main()
+    finally:
+        sys.argv = argv
+
+    con = sqlite3.connect(db)
+    rows = dict(con.execute("SELECT path, session_id FROM indexed_logs"))
+    assert rows == {paths[0]: "claude-code-" + stems[0],
+                    paths[1]: "claude-code-" + stems[1]}, rows
+    for p in paths:
+        size, mtime = con.execute(
+            "SELECT size, mtime FROM indexed_logs WHERE path = ?",
+            (p,)).fetchone()
+        st = os.stat(p)
+        assert (size, mtime) == (st.st_size, st.st_mtime), p
+    con.close()
+
+    # refresh right after the rebuild: nothing changed, nothing re-indexed
+    n_checked, n_updated, _ms = refresh.refresh(db)
+    assert (n_checked, n_updated) == (0, 0), (n_checked, n_updated)
