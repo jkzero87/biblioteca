@@ -1,6 +1,6 @@
 {
   "name": "dsh-biblioteca-cue",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "In-turn cues from the biblioteca familiarity index: a dsh agent/pre-step hook",
   "type": "module",
   "main": "lib/index.js",
