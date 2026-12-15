@@ -14,8 +14,10 @@ appended, skipping session ids already present, until there are 3 cards
 or the OR search is exhausted; [familiar] lines stay as the AND run
 returned them. An AND that matched nothing keeps the original fallback:
 the OR result replaces it whole. In OR mode [card] hits rank by
-query-word coverage (the distinct query terms the card contains) first
-and score second; AND keeps the score-only ranking. The footer says which
+query-word coverage (the distinct query terms the card contains, minus
+the common ones — a term present in more than 50% of the cards, e.g. a
+date part, is named in the footer and not counted) first and score
+second; AND keeps the score-only ranking. The footer says which
 search returned the results (mode=and / mode=or / mode=and+or). The
 top-up is the only case that can push the CLI beyond MAX_LINES: reaching
 3 cards comes first. search_with_fallback() holds this rule for BOTH the
@@ -166,6 +168,18 @@ def _query_tokens(words):
     return out
 
 
+def doc_freq(con, tokens):
+    """Document frequency per token: how many cards_fts rows match it.
+
+    One count query per token — the same MATCH coverage_of uses per card,
+    without the rowid restriction. Tokens come from _query_tokens, so each
+    is a single unicode61 token and the quoted phrase matches it exactly.
+    """
+    return {t: con.execute(
+        "SELECT count(*) FROM cards_fts WHERE cards_fts MATCH ?",
+        ('"%s"' % t,)).fetchone()[0] for t in tokens}
+
+
 def parse_iso(s):
     return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%S").replace(
         tzinfo=datetime.timezone.utc
@@ -250,7 +264,7 @@ def match_where(table, q, projs, project):
 
 
 def run_search(con, words, q, project, now, max_lines=MAX_LINES,
-               snippet_chars=SNIPPET_CHARS, only_ids=None):
+               snippet_chars=SNIPPET_CHARS, only_ids=None, common_out=None):
     """Run the two-level ranked search with the FTS5 query `q`.
 
     Level 1 searches cards_fts (recollection), level 2 searches familiar_fts
@@ -259,7 +273,10 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     clipped to `snippet_chars`. `only_ids` (a set of session ids, or None)
     restricts BOTH levels to those sessions: the FTS query, the ranking,
     the coverage and the weights are unchanged, only the candidate set
-    shrinks (rows outside the set are skipped before scoring). Returns
+    shrinks (rows outside the set are skipped before scoring).
+    `common_out` (a list, or None) receives, on an OR-mode run, the query
+    tokens excluded from coverage because they are common (see below); it
+    stays empty when nothing was excluded. Returns
     (lines, seen, card_hits): the result lines (up to max_lines, possibly
     empty), every session id returned, and the ids returned at level 1.
     """
@@ -275,11 +292,29 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     # the OR joiner — never from a quoted AND query.
     or_mode = " OR " in q
     cov_terms = _query_tokens(words)
+    # Coverage counts only tokens that are NOT common: a token present in
+    # more than 50% of the cards (date parts like "2026", "12") matches
+    # almost every card, so counting it would give every card a high cov
+    # and hide the discriminating terms. Common tokens still take part in
+    # the MATCH query and in bm25; they are only left out of the cov count
+    # (and named in the CLI trailer via common_out). If ALL tokens are
+    # common, coverage counts all of them — today's behaviour.
+    counted_terms = cov_terms
+    if or_mode and cov_terms:
+        total = con.execute("SELECT count(*) FROM cards").fetchone()[0]
+        freq = doc_freq(con, cov_terms)
+        common = [t for t in cov_terms if freq[t] * 2 > total]
+        counted = [t for t in cov_terms if freq[t] * 2 <= total]
+        if counted:
+            counted_terms = counted
+            if common_out is not None:
+                common_out.clear()
+                common_out.extend(common)
 
     def coverage_of(rowid):
-        """# distinct query terms present in this card's cards_fts columns."""
+        """# distinct counted query terms in this card's cards_fts columns."""
         k = 0
-        for t in cov_terms:
+        for t in counted_terms:
             if con.execute(
                 "SELECT 1 FROM cards_fts WHERE cards_fts MATCH ? AND rowid = ?",
                 ('"%s"' % t, rowid)).fetchone():
@@ -347,7 +382,7 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
                 if not snip:
                     snip = snippet_of(con, "cards_fts", colidx, rowid, q,
                                      snippet_chars)
-        cov_field = "" if cov is None else "cov=%d/%d " % (cov, len(cov_terms))
+        cov_field = "" if cov is None else "cov=%d/%d " % (cov, len(counted_terms))
         lines.append(
             f"[card] {sid}  {start_of(sid)}  matched={','.join(tags)}  "
             f"bm25={bm25:.2f} recency={recency:.3f} salience={local_sal:.1f} "
@@ -414,7 +449,8 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
 
 
 def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
-                         snippet_chars=SNIPPET_CHARS, only_ids=None):
+                         snippet_chars=SNIPPET_CHARS, only_ids=None,
+                         common_out=None):
     """One AND→OR decision, shared by the CLI (main) and the server
     (library_server.library_search): AND first, top up when AND is weak.
 
@@ -441,13 +477,16 @@ def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
 
     Returns (lines, seen, card_hits, mode). card_hits carries every
     [card] session id returned, in line order — topped-up hits included —
-    so callers that record access (the server) see them all.
+    so callers that record access (the server) see them all. `common_out`
+    (a list, or None) receives the OR-mode run's common query tokens (see
+    run_search); main() names them in the trailer.
     """
     q_and = fts_query(" ".join(words))
     lines, seen, card_hits = run_search(con, words, q_and, project, now,
                                         max_lines=max_lines,
                                         snippet_chars=snippet_chars,
-                                        only_ids=only_ids)
+                                        only_ids=only_ids,
+                                        common_out=common_out)
     n_cards = sum(1 for l in lines if l.startswith("[card] "))
     if n_cards >= MIN_CARDS or len(words) <= 1:
         return lines, seen, card_hits, "and"
@@ -458,7 +497,7 @@ def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
         or_lines, or_seen, or_hits = run_search(
             con, words, q_or, project, now,
             max_lines=max_lines, snippet_chars=snippet_chars,
-            only_ids=only_ids)
+            only_ids=only_ids, common_out=common_out)
         if or_lines:
             return or_lines, or_seen, or_hits, "or"
         return lines, seen, card_hits, "and"
@@ -469,7 +508,8 @@ def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
     # never missed; only what is needed to reach MIN_CARDS is appended.
     or_lines, _or_seen, _or_hits = run_search(
         con, words, q_or, project, now,
-        max_lines=None, snippet_chars=snippet_chars, only_ids=only_ids)
+        max_lines=None, snippet_chars=snippet_chars, only_ids=only_ids,
+        common_out=common_out)
     added = 0
     for l in or_lines:
         if not l.startswith("[card] "):
@@ -514,8 +554,9 @@ def main():
     now = datetime.datetime.now(datetime.timezone.utc)
     # The ONE AND→OR decision (top-up rule), shared with the server:
     # search_with_fallback. mode: and / or / and+or.
+    common_tokens = []
     lines, seen, _card_hits, search_mode = search_with_fallback(
-        con, words, project, now)
+        con, words, project, now, common_out=common_tokens)
     # The footer names the query form that returned the results; only the
     # whole-OR fallback (mode "or") reports the OR query.
     q_used = fts_query(" ".join(words), or_mode=(search_mode == "or"))
@@ -538,7 +579,13 @@ def main():
     proj = f", project: {project}" if project else ""
     touch_note = ", touch" if touch else ""
     zone = ", %s" % zone_note() if n else ""
-    print(f"[{n} results, {len(text.encode('utf-8'))} bytes, {ms:.1f} ms, query: {q_used}{proj}{touch_note}, mode={search_mode}{zone}]")
+    trailer = (f"[{n} results, {len(text.encode('utf-8'))} bytes, {ms:.1f} ms, "
+               f"query: {q_used}{proj}{touch_note}, mode={search_mode}{zone}]")
+    # Coverage-ranked output (mode or / and+or): name the tokens the cov
+    # count left out because they are common (> 50% of the cards).
+    if common_tokens and search_mode != "and":
+        trailer += ", common (not counted in cov): %s" % ", ".join(common_tokens)
+    print(trailer)
 
 
 if __name__ == "__main__":
