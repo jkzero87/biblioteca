@@ -37,6 +37,7 @@ Run: .venv/bin/python3 -m pytest -q src/test_library_path.py
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 
@@ -426,7 +427,10 @@ def test_path_validation(env):
     assert res.get("isError") is True
 
 
-def test_path_mode_ignores_query(env):
+def test_path_query_no_match_keeps_path_answer(env):
+    # path+query: a query matching none of the path's sessions returns
+    # exactly the path-only answer plus one line "query matched none of
+    # these sessions" (before: the query was ignored silently).
     con = sqlite3.connect(env.path)
     add_card(con, "session-i", "2026-12-02T10:00:00", "2026-12-02T11:00:00",
              DEMO, tema="Ignores query")
@@ -434,8 +438,13 @@ def test_path_mode_ignores_query(env):
     con.close()
     r1 = call(env, {"path": DEMO})
     r2 = call(env, {"query": "totally unrelated words", "path": DEMO})
-    # identical except the timing field in the trailer
-    assert text_of(r1).splitlines()[:-1] == text_of(r2).splitlines()[:-1]
+    p_lines = text_of(r1).splitlines()
+    c_lines = text_of(r2).splitlines()
+    assert c_lines[:-1] == p_lines[:-1] + [
+        "query matched none of these sessions"], c_lines
+    # same path-mode trailer (timing field masked: it varies per call)
+    assert re.sub(r"\d+\.\d+ ms", "T ms", c_lines[-1]) == \
+        re.sub(r"\d+\.\d+ ms", "T ms", p_lines[-1]), (c_lines[-1], p_lines[-1])
 
 
 # --- 11. "~" is expanded for the sessions query -------------------------

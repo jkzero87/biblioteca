@@ -303,10 +303,15 @@ def library_search(db, query, project, path=None):
     records access only for the returned [card] hits (the server is the
     --touch consumer).
 
-    With a path argument the query is ignored and the path answer is built
-    instead (_library_search_path): sessions worked inside the path plus the
-    disk catalog entry for it."""
+    With a path argument AND a non-empty query, the sessions path mode
+    would return for the path are the ONLY candidates of the same search
+    (_library_search_path_query): its result lines come first, then the
+    remaining path sessions under "other sessions in <path>:". A path
+    alone (no query) keeps the path answer (_library_search_path):
+    sessions worked inside the path plus the disk catalog entry for it."""
     if path is not None:
+        if isinstance(query, str) and query.strip():
+            return _library_search_path_query(db, query, project, path)
         return _library_search_path(db, path)
     # Phase 5: the index is fresh when the search runs; a refresh failure
     # must never fail the search (log it and search the stale index).
@@ -576,6 +581,17 @@ def _catalog_lookup(rows, p):
             "total": len(matches)}
 
 
+def _session_line(sid, start, end, tema, wrote):
+    """One path-mode session line: local date, tema (clipped), the
+    wrote/committed flag and the session id."""
+    date = search.local_date(start or end) or "?"
+    title = clip(tema or "", PATH_TITLE_CHARS)
+    if not title:
+        title = "(no title)"
+    return "- %s  %s  wrote/committed: %s  %s" % (
+        date, title, "yes" if wrote else "no", sid)
+
+
 def _path_report(p, sessions):
     """Render the path answer: sessions first, then the disk index part.
     Session dates are the LOCAL date of the UTC card stamp (the zone is
@@ -590,12 +606,7 @@ def _path_report(p, sessions):
             head += ", showing %d" % PATH_MAX_SESSIONS
         lines.append(head + "):")
         for sid, start, end, tema, wrote in shown:
-            date = search.local_date(start or end) or "?"
-            title = clip(tema or "", PATH_TITLE_CHARS)
-            if not title:
-                title = "(no title)"
-            lines.append("- %s  %s  wrote/committed: %s  %s"
-                         % (date, title, "yes" if wrote else "no", sid))
+            lines.append(_session_line(sid, start, end, tema, wrote))
     # Disk index part: sessions alone + one line when unavailable.
     csv_path = os.environ.get(INDEX_CSV_ENV)
     if not csv_path:
@@ -655,6 +666,82 @@ def _library_search_path(db, path):
     zone = ", %s" % search.zone_note() if sessions else ""
     return tool_ok("\n".join(lines) + "\n[path: %s, %d sessions, %.1f ms%s]"
                    % (display, len(sessions), ms, zone))
+
+
+def _library_search_path_query(db, query, project, path):
+    """Path + query: the path's sessions ranked by the query.
+
+    The session ids path mode would return for the path
+    (_sessions_under_path) are the ONLY candidates of the normal query
+    search (search.search_with_fallback — same AND / and+or / OR rules,
+    restricted via only_ids; ranking, coverage and weights unchanged):
+    its result lines come first (search order, clipped and capped as in
+    query mode; access recorded for the [card] hits, same --touch
+    contract), then the remaining path sessions — the ones the search did
+    not return — in the path-mode order, under the separator line
+    "other sessions in <path>:". When the restricted search returns
+    nothing, the answer is exactly the path-only answer plus one line
+    "query matched none of these sessions" (delegated to
+    _library_search_path so the path-only output cannot drift).
+    """
+    display = _norm_path(path)   # shown in the answer, as the user gave it
+    p = _match_path(path)        # expanded/normalized for the sessions query
+    # Same freshness contract as both modes: refresh first, never fail the
+    # search over a refresh failure (skipped in read-only mode).
+    if not READONLY:
+        try:
+            refresh.refresh(DB_PATH)
+        except Exception as exc:
+            log("refresh failed, searching stale index: %s" % exc)
+    t0 = time.monotonic()
+    con = db.con()
+    sessions = _sessions_under_path(con, p)
+    words = query.split()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    only_ids = set(sid for sid, _start, _end, _tema, _wrote in sessions)
+    lines, seen, card_hits, mode = search.search_with_fallback(
+        con, words, project, now, max_lines=None,
+        snippet_chars=SEARCH_SNIPPET_CHARS, only_ids=only_ids)
+    if not lines:
+        # Nothing matched: exactly the path-only answer plus one line,
+        # inserted before its trailer (the path-only answer, trailer
+        # included, is built by the path-only code).
+        res = _library_search_path(db, path)
+        body, trailer = res["content"][0]["text"].rsplit("\n", 1)
+        return tool_ok(body + "\nquery matched none of these sessions\n"
+                       + trailer)
+    # Matched: access recorded for the returned [card] hits (same
+    # --touch contract as query mode); skipped in read-only mode.
+    if card_hits and not READONLY:
+        for sid in card_hits:
+            con.execute(
+                "UPDATE cards SET access_count = access_count + 1, "
+                "last_accessed = ? WHERE id = ?",
+                (now.strftime("%Y-%m-%dT%H:%M:%S"), sid),
+            )
+        con.commit()
+    n_results = len(lines)
+    shown = [_clip_card(l) for l in lines[:SEARCH_MAX_CARDS]]
+    omitted = n_results - len(shown)
+    body = list(shown)
+    # The remaining path sessions (the search returned nothing for them),
+    # in the path-mode order, as path-mode session lines.
+    rest = [s for s in sessions if s[0] not in seen]
+    if rest:
+        body.append("other sessions in %s:" % display)
+        for sid, start, end, tema, wrote in rest:
+            body.append(_session_line(sid, start, end, tema, wrote))
+    ms = (time.monotonic() - t0) * 1000
+    # Header mode: path+query. The zone is named once per answer (trailer).
+    trailer = ("[path+query: %s, %d results, %d bytes, %.1f ms, project: %s,"
+               " mode: %s, %s]" % (
+                   display, n_results,
+                   sum(len(l.encode("utf-8")) for l in shown) + len(shown) - 1,
+                   ms, project or "-", mode, search.zone_note()))
+    if omitted:
+        trailer += " (%d card%s not shown)" % (
+            omitted, "" if omitted == 1 else "s")
+    return tool_ok("\n".join(body) + "\n" + trailer)
 
 
 # ---------------------------------------------------------------- open

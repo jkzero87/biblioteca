@@ -250,15 +250,18 @@ def match_where(table, q, projs, project):
 
 
 def run_search(con, words, q, project, now, max_lines=MAX_LINES,
-               snippet_chars=SNIPPET_CHARS):
+               snippet_chars=SNIPPET_CHARS, only_ids=None):
     """Run the two-level ranked search with the FTS5 query `q`.
 
     Level 1 searches cards_fts (recollection), level 2 searches familiar_fts
     (familiarity) for sessions level 1 did not return. `max_lines` caps the
     total lines returned (MAX_LINES by default, None = no cap). Snippets are
-    clipped to `snippet_chars`. Returns (lines, seen, card_hits): the result
-    lines (up to max_lines, possibly empty), every session id returned, and
-    the ids returned at level 1.
+    clipped to `snippet_chars`. `only_ids` (a set of session ids, or None)
+    restricts BOTH levels to those sessions: the FTS query, the ranking,
+    the coverage and the weights are unchanged, only the candidate set
+    shrinks (rows outside the set are skipped before scoring). Returns
+    (lines, seen, card_hits): the result lines (up to max_lines, possibly
+    empty), every session id returned, and the ids returned at level 1.
     """
     lines = []
     seen = set()
@@ -296,6 +299,8 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
         for rowid, sid, rank in rows:
             if sid in seen:
                 continue
+            if only_ids is not None and sid not in only_ids:
+                continue  # restricted search: not one of the given session ids
             f = factors(con, sid, rank, now, terms)
             row = (rowid, sid, *f)
             if annotate is not None:
@@ -409,9 +414,14 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
 
 
 def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
-                         snippet_chars=SNIPPET_CHARS):
+                         snippet_chars=SNIPPET_CHARS, only_ids=None):
     """One AND→OR decision, shared by the CLI (main) and the server
     (library_server.library_search): AND first, top up when AND is weak.
+
+    `only_ids` (a set of session ids, or None) restricts the whole
+    decision — the AND run, the top-up and the whole-OR fallback — to
+    those sessions (run_search only); the rules, ranking and weights are
+    unchanged.
 
     Run the AND query (every word must match). When it returns at least
     MIN_CARDS [card] lines — or the query is a single word — those are the
@@ -436,7 +446,8 @@ def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
     q_and = fts_query(" ".join(words))
     lines, seen, card_hits = run_search(con, words, q_and, project, now,
                                         max_lines=max_lines,
-                                        snippet_chars=snippet_chars)
+                                        snippet_chars=snippet_chars,
+                                        only_ids=only_ids)
     n_cards = sum(1 for l in lines if l.startswith("[card] "))
     if n_cards >= MIN_CARDS or len(words) <= 1:
         return lines, seen, card_hits, "and"
@@ -446,7 +457,8 @@ def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
         # OR result (same cap as the AND run) replaces it.
         or_lines, or_seen, or_hits = run_search(
             con, words, q_or, project, now,
-            max_lines=max_lines, snippet_chars=snippet_chars)
+            max_lines=max_lines, snippet_chars=snippet_chars,
+            only_ids=only_ids)
         if or_lines:
             return or_lines, or_seen, or_hits, "or"
         return lines, seen, card_hits, "and"
@@ -457,7 +469,7 @@ def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
     # never missed; only what is needed to reach MIN_CARDS is appended.
     or_lines, _or_seen, _or_hits = run_search(
         con, words, q_or, project, now,
-        max_lines=None, snippet_chars=snippet_chars)
+        max_lines=None, snippet_chars=snippet_chars, only_ids=only_ids)
     added = 0
     for l in or_lines:
         if not l.startswith("[card] "):
