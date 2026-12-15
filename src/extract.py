@@ -89,7 +89,11 @@ Card fields and their source in the log:
 
 Usage:
   python3 src/extract.py [--exclude=session-uuid-prefix]... [--root DIR] [--out FILE]
+
+main() also indexes the Claude Code session logs (extract_cc.find_cc_logs,
+task 9.2) with the same card fields; see src/extract_cc.py.
 """
+import datetime
 import json
 import os
 import re
@@ -361,6 +365,81 @@ def join_turn_answers(turn_answers):
     return LAST_ANSWER_JOIN.join(answers) if answers else None
 
 
+# Shared card-building helpers (factored out of extract_card for task 9.2 so
+# the Claude Code extractor in extract_cc.py reuses the SAME rules; dsh
+# behavior is unchanged — these are the same lines that used to be inline).
+TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def format_card_time(dt):
+    """Aware datetime -> the card's start/end string: UTC, second precision.
+    The format is shared by dsh logs (ms epoch) and Claude Code logs (ISO
+    8601 timestamps)."""
+    return dt.astimezone(datetime.timezone.utc).strftime(TIMESTAMP_FORMAT)
+
+
+def add_commit_hashes(commits, content):
+    """Record into the OrderedDict `commits` every hash COMMIT_RE finds in
+    `content` (first-seen order, cap MAX_COMMIT_HASHES)."""
+    for m in COMMIT_RE.finditer(content):
+        if m.group(1) not in commits and len(commits) < MAX_COMMIT_HASHES:
+            commits[m.group(1)] = None
+
+
+def files_display_lists(written, readonly):
+    """(display files, file classes): written files first, then only-read,
+    chronological inside each group, capped to MAX_FILES; class 'write' for
+    files in `written`, 'read' for the rest."""
+    files = (list(written) + list(readonly))[:MAX_FILES]
+    classes = ["write" if f in written else "read" for f in files]
+    return files, classes
+
+
+def select_bash_commands(bash_calls, call_errors):
+    """(bash_commands, command_classes): salience-ordered (stable sort keeps
+    chronology inside each priority), deterministic; RETRIEVAL commands never
+    appear (searching is not evidence — they stay in familiar_terms)."""
+    order = sorted(
+        (i for i in range(len(bash_calls)) if not is_retrieval(bash_calls[i][0])),
+        key=lambda i: salience_prio(bash_calls[i][0], bash_calls[i][1], call_errors),
+    )
+    chosen = order[:MAX_COMMANDS]
+    commands = [bash_calls[i][0][:120] for i in chosen]
+    classes = [
+        CLASS_NAMES[salience_prio(bash_calls[i][0], bash_calls[i][1], call_errors)]
+        for i in chosen
+    ]
+    return commands, classes
+
+
+def build_familiar_classes(familiar, written, readonly, bash_calls, call_errors,
+                           arg_cls):
+    """One class per familiar term (same order as familiar_terms): file paths
+    take the file class (written vs everything else), bash commands take the
+    command class ('retrieval' or the salience class), and path args of other
+    tools take the class recorded at insertion."""
+    cmd_by_term = {}
+    for full, cid in bash_calls:
+        t = full[:FAMILIAR_CMD_CHARS]
+        if t not in cmd_by_term:
+            cmd_by_term[t] = (full, cid)
+    classes = []
+    for term in familiar:
+        if term in written:
+            classes.append("write")
+        elif term in readonly:
+            classes.append("read")
+        elif term in cmd_by_term:
+            full, cid = cmd_by_term[term]
+            classes.append(
+                "retrieval" if is_retrieval(full)
+                else CLASS_NAMES[salience_prio(full, cid, call_errors)]
+            )
+        else:
+            classes.append(arg_cls.get(term, "read"))
+    return classes
+
+
 def extract_card(path, lines=None):
     card = {
         "id": None,
@@ -533,10 +612,7 @@ def extract_card(path, lines=None):
                             readonly[v] = None
                         paths_seen.add(v)
             if msg.get("isError") is not True:
-                content = text_of(msg.get("content"))
-                for m in COMMIT_RE.finditer(content):
-                    if m.group(1) not in commits and len(commits) < MAX_COMMIT_HASHES:
-                        commits[m.group(1)] = None
+                add_commit_hashes(commits, text_of(msg.get("content")))
     # the last turn may have no turn/end (the log ends inside it): flush its
     # pending answer, then build last_answer = each turn's final answer,
     # capped per turn and for the session, joined in order
@@ -549,54 +625,23 @@ def extract_card(path, lines=None):
     def iso(ms):
         if ms is None:
             return None
-        import datetime
-        return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%S"
+        return format_card_time(
+            datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc)
         )
     card["start"] = iso(min_t)
     card["end"] = iso(max_t)
     # display files: written first, then only-read, chronological inside each group
-    files_display = (list(written) + list(readonly))[:MAX_FILES]
+    files_display, file_classes = files_display_lists(written, readonly)
     card["files_touched"] = files_display
-    card["file_classes"] = ["write" if f in written else "read" for f in files_display]
-    # display bash commands: salience-ordered (stable sort keeps chronology inside
-    # each priority), deterministic; RETRIEVAL commands never appear (searching
-    # is not evidence — they stay in familiar_terms)
-    order = sorted(
-        (i for i in range(len(bash_calls)) if not is_retrieval(bash_calls[i][0])),
-        key=lambda i: salience_prio(bash_calls[i][0], bash_calls[i][1], call_errors),
-    )
-    chosen = order[:MAX_COMMANDS]
-    card["bash_commands"] = [bash_calls[i][0][:120] for i in chosen]
-    card["command_classes"] = [
-        CLASS_NAMES[salience_prio(bash_calls[i][0], bash_calls[i][1], call_errors)]
-        for i in chosen
-    ]
-    # fix pass 2: one class per familiar term (same order as familiar_terms):
-    # file paths take the file class (written vs everything else), bash
-    # commands take the command class ('retrieval' or the salience class),
-    # and path args of other tools take the class recorded at insertion.
-    cmd_by_term = {}
-    for full, cid in bash_calls:
-        t = full[:FAMILIAR_CMD_CHARS]
-        if t not in cmd_by_term:
-            cmd_by_term[t] = (full, cid)
-    familiar_classes = []
-    for term in familiar:
-        if term in written:
-            familiar_classes.append("write")
-        elif term in readonly:
-            familiar_classes.append("read")
-        elif term in cmd_by_term:
-            full, cid = cmd_by_term[term]
-            familiar_classes.append(
-                "retrieval" if is_retrieval(full)
-                else CLASS_NAMES[salience_prio(full, cid, call_errors)]
-            )
-        else:
-            familiar_classes.append(arg_cls.get(term, "read"))
+    card["file_classes"] = file_classes
+    # display bash commands: salience-ordered, deterministic; RETRIEVAL
+    # commands never appear (searching is not evidence)
+    card["bash_commands"], card["command_classes"] = select_bash_commands(
+        bash_calls, call_errors)
+    # fix pass 2: one class per familiar term (same order as familiar_terms)
     card["familiar_terms"] = list(familiar)
-    card["familiar_classes"] = familiar_classes
+    card["familiar_classes"] = build_familiar_classes(
+        familiar, written, readonly, bash_calls, call_errors, arg_cls)
     card["commit_hashes"] = list(commits)
     card["n_writes"] = n_writes
     card["n_commits"] = len(commits)
@@ -630,11 +675,20 @@ def main():
             out = args[i]
         i += 1
     logs = find_logs(root, excludes)
+    # Claude Code session logs (task 9.2): plain .jsonl files, indexed with
+    # the same card fields. A missing BIBLIOTECA_CC_ROOT is skipped silently.
+    import extract_cc
+    cc_logs = extract_cc.find_cc_logs()
     cards = []
     failures = []
     for path in logs:
         try:
             cards.append(extract_card(path))
+        except Exception as e:
+            failures.append({"path": path, "reason": f"{type(e).__name__}: {e}"})
+    for path in cc_logs:
+        try:
+            cards.append(extract_cc.extract_cc_card(path))
         except Exception as e:
             failures.append({"path": path, "reason": f"{type(e).__name__}: {e}"})
     # n_new_files: process sessions in start-time order (id breaks ties);

@@ -59,7 +59,7 @@ LANDMARK_RE = re.compile(r"^\[(\d+)\] \[(?:user|observed)\] ")
 
 
 def build_shadow_tree():
-    """Copy the db, the char ratio and the 5 server modules to TMP; the
+    """Copy the db, the char ratio and the 6 server modules to TMP; the
     spawned server resolves ROOT from its own path and works on these
     copies, never on the real data/."""
     os.makedirs(os.path.join(TMP, "data"))
@@ -67,7 +67,7 @@ def build_shadow_tree():
     for name in ("library.db", "char_ratio.json"):
         shutil.copyfile(os.path.join(ROOT, "data", name),
                         os.path.join(TMP, "data", name))
-    for name in ("library_server", "search", "extract",
+    for name in ("library_server", "search", "extract", "extract_cc",
                  "refresh", "build_index"):
         shutil.copyfile(os.path.join(ROOT, "src", name + ".py"),
                         os.path.join(TMP, "src", name + ".py"))
@@ -412,7 +412,7 @@ def _readonly_shadow_tree(tmp_path):
     for name in ("library.db", "char_ratio.json"):
         shutil.copyfile(os.path.join(ROOT, "data", name),
                         os.path.join(tmp_path, "data", name))
-    for name in ("library_server", "search", "extract",
+    for name in ("library_server", "search", "extract", "extract_cc",
                  "refresh", "build_index"):
         shutil.copyfile(os.path.join(ROOT, "src", name + ".py"),
                         os.path.join(tmp_path, "src", name + ".py"))

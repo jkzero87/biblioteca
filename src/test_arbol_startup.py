@@ -82,7 +82,7 @@ def build_shadow(tmp, fake_update):
     for name in ("library.db", "char_ratio.json"):
         shutil.copyfile(os.path.join(ROOT, "data", name),
                         os.path.join(tmp, "data", name))
-    for name in ("library_server", "search", "extract", "refresh",
+    for name in ("library_server", "search", "extract", "extract_cc", "refresh",
                  "build_index"):
         shutil.copyfile(os.path.join(ROOT, "src", name + ".py"),
                         os.path.join(tmp, "src", name + ".py"))
@@ -297,7 +297,7 @@ class TestNonReadonlyShadowStillBoots(unittest.TestCase):
         for name in ("library.db", "char_ratio.json"):
             shutil.copyfile(os.path.join(ROOT, "data", name),
                             os.path.join(tmp, "data", name))
-        for name in ("library_server", "search", "extract", "refresh",
+        for name in ("library_server", "search", "extract", "extract_cc", "refresh",
                      "build_index"):
             shutil.copyfile(os.path.join(ROOT, "src", name + ".py"),
                             os.path.join(tmp, "src", name + ".py"))

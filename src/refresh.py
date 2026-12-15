@@ -13,6 +13,10 @@ indexed_logs, so the next refresh retries it. A log still being written
 (zstd stream without EOF within 10 s) is treated the same way: skipped,
 retried next refresh - so a refresh never blocks behind an active session.
 
+Claude Code session logs (extract_cc.find_cc_logs, task 9.2) go through the
+same indexed_logs size/mtime check, but are read plain (no zstd) and without
+the turn cutoff: their .jsonl logs carry no turn/end events.
+
 Stdlib only; log files are read-only (decompressed with the zstd CLI via
 extract.iter_lines). n_new_files is exact when the batch is the whole
 library (full rebuild) and approximate otherwise: the reference path set
@@ -33,6 +37,7 @@ import time
 
 import build_index
 import extract
+import extract_cc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(ROOT, "data", "library.db")
@@ -124,6 +129,10 @@ def refresh(db=DB_PATH):
     """
     t0 = time.perf_counter()
     logs = extract.find_logs(extract.DEFAULT_ROOT, [])
+    # Claude Code session logs (task 9.2): same indexed_logs size/mtime
+    # check below; a missing BIBLIOTECA_CC_ROOT is skipped silently.
+    cc_logs = extract_cc.find_cc_logs()
+    cc_paths = set(cc_logs)
     con = sqlite3.connect(db)
     create_schema_and_indexed(con)
     known = dict(
@@ -133,7 +142,7 @@ def refresh(db=DB_PATH):
         )
     )
     changed = []
-    for path in logs:
+    for path in logs + cc_logs:
         try:
             st = os.stat(path)
         except OSError:
@@ -146,6 +155,15 @@ def refresh(db=DB_PATH):
         # 1) re-extract the changed sessions, outside the write transaction
         batch = []
         for path, st in changed:
+            if path in cc_paths:
+                # Claude Code log: plain read, no zstd and no turn cutoff
+                # (task 9.2) — the same card fields as dsh.
+                try:
+                    card = extract_cc.extract_cc_card(path)
+                except Exception:
+                    continue
+                batch.append((path, st, card))
+                continue
             try:
                 upto = _cutoff_lines(path)
             except Exception:
