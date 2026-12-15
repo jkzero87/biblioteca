@@ -209,10 +209,12 @@ CREATE TABLE IF NOT EXISTS cards (
 );
 -- recollection: curated, capped display fields (+ cwd path components,
 -- so a project name like "jira-rag" matches /home/jkzero/jira-rag;
--- + last_answer: the session's last visible assistant text, extract.py)
+-- + last_answer: the session's last visible assistant text, extract.py;
+-- porter unicode61: word forms match — a query "symlink" finds a card
+-- whose text says "symlinks", "install" finds "installed")
 CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
     id, first_message, files_text, commands_text, cwd_text, last_answer,
-    tokenize='unicode61'
+    tokenize='porter unicode61'
 );
 -- familiarity: lossless per-session term list
 CREATE VIRTUAL TABLE IF NOT EXISTS familiar_fts USING fts5(
@@ -243,13 +245,18 @@ def _json_list(text):
 
 
 def ensure_last_answer(con):
-    """Schema guard for dbs that predate the last_answer column (idempotent).
+    """Schema guard for dbs that predate the last_answer column, or whose
+    cards_fts uses a different tokenizer than SCHEMA (idempotent).
 
     A rebuild writes a fresh temp db with the current SCHEMA, so this only
     fires for an existing db that is inserted into directly (refresh).
     cards gains the column with ALTER TABLE (appended at the end, its
     SCHEMA position); cards_fts cannot take a column (fts5 has no ADD
     COLUMN), so it is rebuilt from cards when the column is missing.
+    The same rebuild also upgrades the tokenizer: SCHEMA's cards_fts uses
+    'porter unicode61', and a db built with a different one (the old plain
+    unicode61) is detected from its sqlite_master.sql and rebuilt, so an
+    old db is upgraded, not left half-migrated.
     No-op on a current db or when there is no cards table yet
     (create_schema makes the current one).
     """
@@ -257,7 +264,14 @@ def ensure_last_answer(con):
     if not cards_cols:
         return
     fts_cols = [r[1] for r in con.execute("PRAGMA table_info(cards_fts)")]
-    if cards_cols[-1] == "last_answer" and fts_cols[-1:] == ["last_answer"]:
+    # Tokenizer guard: read the existing table's CREATE statement from
+    # sqlite_master.sql; SCHEMA's cards_fts is declared with porter.
+    fts_sql_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' "
+        "AND name='cards_fts'").fetchone()
+    fts_sql = fts_sql_row[0] if fts_sql_row else ""
+    if (cards_cols[-1] == "last_answer" and fts_cols[-1:] == ["last_answer"]
+            and "porter" in fts_sql):
         return
     if "last_answer" not in cards_cols:
         con.execute("ALTER TABLE cards ADD COLUMN last_answer TEXT")
@@ -265,7 +279,7 @@ def ensure_last_answer(con):
     con.execute("DROP TABLE IF EXISTS cards_fts_rebuild")
     con.execute("CREATE VIRTUAL TABLE cards_fts_rebuild USING fts5("
                 "id, first_message, files_text, commands_text, cwd_text, "
-                "last_answer, tokenize='unicode61')")
+                "last_answer, tokenize='porter unicode61')")
     rows = []
     for cid, fm, files, bcmds, cwd, la in con.execute(
             "SELECT id, first_message, files, bash_commands, cwd, "
