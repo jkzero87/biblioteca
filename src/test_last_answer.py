@@ -25,6 +25,14 @@ search.py):
   4. rebuild: build_index.main() preserves a card from a pre-last_answer db
      (row padded with NULL last_answer, FTS row padded with ""), not deletes
      it, and keeps its access stamp.
+  5. echo filtering: when a turn's answer is captured, pasted
+     search-result lines are dropped — lines whose stripped text is only a
+     progress marker (^STEP \\d+/\\d+$), lines whose stripped text, after an
+     optional list/number marker ("#1 ", "1. ", "- "), starts with
+     "[card] " or "[familiar] ", and lines carrying both "matched=" and
+     "score="; prose, code fences and every other line are kept
+     unchanged (extract.strip_result_echoes). A report that merely QUOTES
+     search results can no longer outrank the session holding the finding.
 
 Hermetic: fixture dbs in a temp dir; never touches data/.
 
@@ -278,6 +286,93 @@ def test_extract_no_visible_assistant_text():
     assert card["last_answer"] is None
 
 
+# --- 5. echo filtering: pasted search-result lines -------------------------
+
+def test_strip_result_echoes_markers_prefixes_and_pairs():
+    """Unit: a line is dropped when its stripped text — after an optional
+    list/number marker ("#1 ", "1. ", "- ", "* ", "> ") — starts with
+    "[card] " or "[familiar] ", or when it carries both "matched=" and
+    "score=". Code fences and every other line are kept unchanged."""
+    text = "\n".join([
+        "Prose mentioning matched and score in a sentence.",   # kept
+        "[card] session-x  snippet, no factors",               # prefix rule
+        "[familiar] session-y  snippet",                       # prefix rule
+        "  - [card] session-z  snippet",                       # marker + prefix
+        "#1 [card] session-w  snippet",                        # marker + prefix
+        "1. [card] session-v  snippet",                        # marker + prefix
+        "* [familiar] session-u  snippet",                     # marker + prefix
+        "```",                                                 # fence kept
+        "code line",                                           # kept
+        "```",                                                 # fence kept
+        "matched=a and score=b together",                      # pair rule
+        "score= alone is kept",                                # kept
+        "matched= alone is kept",                              # kept
+    ])
+    out = extract.strip_result_echoes(text)
+    assert out == "\n".join([
+        "Prose mentioning matched and score in a sentence.",
+        "```",
+        "code line",
+        "```",
+        "score= alone is kept",
+        "matched= alone is kept",
+    ]), out
+
+
+def test_strip_result_echoes_drops_bare_step_markers():
+    """A session indexed mid-turn can store a bare progress marker
+    ("STEP 3/4") as its whole final text: lines whose stripped text is
+    only ^STEP \\d+/\\d+$ are dropped; markers mentioned inside a prose
+    sentence stay."""
+    text = ("STEP 3/4\n"
+            "STEP 12/17\n"
+            "  STEP 1/2  \n"
+            "Prose mentioning STEP 4/9 inline.\n"
+            "[card] session-x  matched=a:observed  score=1.0")
+    assert extract.strip_result_echoes(text) == "Prose mentioning STEP 4/9 inline."
+
+
+def test_extract_report_with_pasted_results_keeps_only_prose():
+    """A report with prose + 3 pasted "[card] ..." lines + a numbered
+    "#1 ... cov=5/7 score=..." line: only the prose survives into
+    last_answer; the code fences around the paste stay."""
+    report = "\n".join([
+        "Top 3 for the AND query:",
+        "```",
+        "[card] session-19979264  2026-12-14T10:20:05  matched=last_answer:observed  bm25=6.20 recency=0.999 salience=2.0 session_sal=3.0 score=12.395  finding",
+        "[card] session-ea0d5d35  2026-12-14T19:45:37  matched=last_answer:observed  bm25=10.74 recency=1.000 salience=1.0 session_sal=3.0 score=10.732  report",
+        "[card] session-3ecd2aa2  2026-12-14T20:24:23  matched=last_answer:observed  bm25=10.12 recency=1.000 salience=1.0 session_sal=3.0 score=10.115  done",
+        "#1 session-dade2544  matched=last_answer:observed  bm25=14.47 recency=1.000 salience=1.0 session_sal=2.6 cov=5/7 score=14.464  quote",
+        "```",
+        "The real finding lives in session-19979264: is_dropped_path drops every path under /tmp/.",
+    ])
+    lines = [_session(), _user("task"),
+             _amsg([{"type": "text", "text": report}], 2000),
+             _turn_end(3000)]
+    card = extract.extract_card("/fake/x.zstd", lines=lines)
+    la = card["last_answer"]
+    expected = ("Top 3 for the AND query:\n```\n```\n"
+                "The real finding lives in session-19979264: "
+                "is_dropped_path drops every path under /tmp/.")
+    assert la == expected, la
+    for frag in ("[card]", "[familiar]", "matched=", "score=", "cov="):
+        assert frag not in la, (frag, la)
+
+
+def test_extract_prose_mentioning_matched_or_score_survives():
+    """Prose that merely mentions 'matched' or 'score' in a sentence is
+    indexed unchanged: only lines carrying BOTH 'matched=' and 'score='
+    (or the [card]/[familiar] prefixes) are dropped."""
+    report = ("The report showed which fields matched and printed the score "
+              "of every hit.\nA sentence about ranking may say matched or "
+              "score without being a result line.")
+    lines = [_session(), _user("task"),
+             _amsg([{"type": "text", "text": report}], 2000),
+             _turn_end(3000)]
+    card = extract.extract_card("/fake/x.zstd", lines=lines)
+    assert card["last_answer"] == report, card["last_answer"]
+
+
 # --- 2. index -------------------------------------------------------------
 
 def test_index_last_answer_searchable():
@@ -420,6 +515,10 @@ def main():
              test_extract_long_answer_keeps_head_and_tail,
              test_extract_session_cap_keeps_most_recent_turns,
              test_extract_no_visible_assistant_text,
+             test_strip_result_echoes_markers_prefixes_and_pairs,
+             test_strip_result_echoes_drops_bare_step_markers,
+             test_extract_report_with_pasted_results_keeps_only_prose,
+             test_extract_prose_mentioning_matched_or_score_survives,
              test_index_last_answer_searchable,
              test_insert_card_migrates_pre_last_answer_db,
              test_rebuild_preserves_pre_last_answer_card]

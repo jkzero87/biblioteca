@@ -23,7 +23,9 @@ Card fields and their source in the log:
                        reasoning or tool calls): the last visible text
                        before the turn ends (`turn/end`) or before the next
                        user turn (`user/message` with source.kind == 'user').
-                       Turn answers are stripped, capped per turn to
+                       Turn answers are stripped, pasted search-result lines
+                       and bare STEP markers are dropped
+                       (strip_result_echoes), capped per turn to
                        LAST_ANSWER_TURN_CHARS (8000: first 4000 + last 4000
                        when longer), joined in order with LAST_ANSWER_JOIN
                        ("\n\n---\n\n"), and the session total capped to
@@ -285,6 +287,56 @@ def is_retrieval(cmd):
 
 CLASS_NAMES = ("error", "commit", "write", "read")
 
+# Pasted search-result lines: search.py builds every result line as
+# "[card] {sid} ... matched={tags} ... score={score} ..." or
+# "[{familiar|searched}] {sid} ... matched={tag} ... score={score} ...".
+# An optional list/number marker may precede the label when a report pastes
+# a numbered list ("#1 ", "1. ", "- ", "* ", "> ").
+_ECHO_MARKER_RE = re.compile(r"^(?:#\s*\d+\s+|[#*>\-]\s+|\d{1,3}[.)]\s+)")
+
+# Bare progress markers ("STEP 3/4"): a session indexed mid-turn can store
+# one as its whole last visible text; it is not an answer.
+_STEP_MARKER_RE = re.compile(r"^STEP \d+/\d+$")
+
+
+def strip_result_echoes(text):
+    """Drop pasted search-result lines from a turn's final answer.
+
+    Why: last_answer is indexed in cards_fts (build_index.insert_card), and
+    agent reports often paste library_search output verbatim — "[card] ...
+    matched=... score=..." and "[familiar] ..." lines, inside a code fence
+    or as a numbered list. A session that merely QUOTES results then carries
+    the query terms and can outrank the session that holds the real finding
+    (2026-12-14, AND query "is_dropped_path /tmp fixtures": the quoting
+    session ranked 1, the finding's own session 2). A session indexed
+    mid-turn can also store a bare progress marker ("STEP 3/4") as its
+    answer. Filtering at capture time — before cap_turn_answer and
+    join_turn_answers — keeps all of that out of the index without touching
+    any other line.
+
+    A line is dropped when its stripped text is only a progress marker
+    (^STEP \\d+/\\d+$), or when its stripped text, after an optional
+    list/number marker ("#1 ", "1. ", "- ", "* ", "> "), starts with
+    "[card] " or "[familiar] " — code fences themselves are kept, only
+    their echo lines go — or when the line contains both "matched=" and
+    "score=" (the two factors every search.py result line prints).
+    Everything else is returned unchanged.
+    """
+    kept = []
+    for line in (text or "").split("\n"):
+        probe = line.strip()
+        if _STEP_MARKER_RE.match(probe):
+            continue
+        m = _ECHO_MARKER_RE.match(probe)
+        if m:
+            probe = probe[m.end():]
+        if probe.startswith("[card] ") or probe.startswith("[familiar] "):
+            continue
+        if "matched=" in probe and "score=" in probe:
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
 
 def cap_turn_answer(text):
     """Cap ONE turn's final answer: keep the first and the last
@@ -396,11 +448,15 @@ def extract_card(path, lines=None):
             # joined field in cards_fts). visible_text excludes reasoning and
             # tool-call blocks, so a reasoning-only or tool-call-only message
             # never overwrites the turn's answer; whitespace-only messages
-            # say nothing either.
+            # say nothing either. Pasted search-result lines are stripped at
+            # capture (strip_result_echoes), so an all-echo message says
+            # nothing either and never overwrites the turn's answer.
             m = data.get("message") if isinstance(data.get("message"), dict) else {}
             text = visible_text(m)
             if text.strip():
-                current_turn_answer = text.strip()
+                cleaned = strip_result_echoes(text.strip())
+                if cleaned.strip():
+                    current_turn_answer = cleaned
         elif et == "turn/end":
             # the turn is over: its last visible assistant text is final
             if current_turn_answer is not None:
