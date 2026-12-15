@@ -7,11 +7,19 @@ Every query word is quoted as an FTS5 phrase, so dots and hyphens work
 (`compatibility.json`, `dsh-recall`, `load.py` -> phrases of adjacent
 tokens).
 
-The search runs as AND first (every word must match); if it returns
-nothing, it is re-run as OR (any word matches). In OR mode [card] hits
-rank by query-word coverage (the distinct query terms the card contains)
-first and score second; AND keeps the score-only ranking. The footer says
-which query returned the results (mode=and / mode=or).
+The search runs as AND first (every word must match). A multi-word AND
+that returns fewer than MIN_CARDS (3) [card] lines is topped up with the
+OR search (any word matches): the OR [card] lines — coverage-ranked — are
+appended, skipping session ids already present, until there are 3 cards
+or the OR search is exhausted; [familiar] lines stay as the AND run
+returned them. An AND that matched nothing keeps the original fallback:
+the OR result replaces it whole. In OR mode [card] hits rank by
+query-word coverage (the distinct query terms the card contains) first
+and score second; AND keeps the score-only ranking. The footer says which
+search returned the results (mode=and / mode=or / mode=and+or). The
+top-up is the only case that can push the CLI beyond MAX_LINES: reaching
+3 cards comes first. search_with_fallback() holds this rule for BOTH the
+CLI and the Phase 4 server (library_server.library_search).
 
 Three labels in fixed order — [card] > [familiar] > [searched] — max 5 lines:
   level 1 (recollection): cards_fts over first_message, files_touched,
@@ -61,6 +69,9 @@ MAX_LINES = 5
 MAX_CANDIDATES = 50
 SNIPPET_CHARS = 80
 SNIPPET_TOKENS = 24
+# A multi-word AND search returning fewer than MIN_CARDS [card] lines is
+# topped up with the OR search (search_with_fallback below).
+MIN_CARDS = 3
 
 # --- date/time rendering ---------------------------------------------------
 # cards.start/end store UTC ISO stamps ("YYYY-MM-DDTHH:MM:SS", built by
@@ -397,6 +408,74 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     return lines, seen, card_hits
 
 
+def search_with_fallback(con, words, project, now, max_lines=MAX_LINES,
+                         snippet_chars=SNIPPET_CHARS):
+    """One AND→OR decision, shared by the CLI (main) and the server
+    (library_server.library_search): AND first, top up when AND is weak.
+
+    Run the AND query (every word must match). When it returns at least
+    MIN_CARDS [card] lines — or the query is a single word — those are the
+    results and the OR search never runs: mode "and".
+
+    A weak AND (1 or 2 [card] lines) is topped up: the OR query (any word
+    matches) runs and its [card] lines — ranked by query-word coverage,
+    then score, as in OR mode — are appended, skipping session ids already
+    present, until there are MIN_CARDS [card] lines or the OR search is
+    exhausted: mode "and+or". [familiar] lines stay exactly as the AND run
+    returned them; the top-up adds [card] lines only.
+
+    An AND that matched NOTHING (no lines at all) keeps the original
+    fallback unchanged: the OR result replaces it whole, under the same
+    max_lines cap, mode "or" (mode "and" when the OR search also returns
+    nothing).
+
+    Returns (lines, seen, card_hits, mode). card_hits carries every
+    [card] session id returned, in line order — topped-up hits included —
+    so callers that record access (the server) see them all.
+    """
+    q_and = fts_query(" ".join(words))
+    lines, seen, card_hits = run_search(con, words, q_and, project, now,
+                                        max_lines=max_lines,
+                                        snippet_chars=snippet_chars)
+    n_cards = sum(1 for l in lines if l.startswith("[card] "))
+    if n_cards >= MIN_CARDS or len(words) <= 1:
+        return lines, seen, card_hits, "and"
+    q_or = fts_query(" ".join(words), or_mode=True)
+    if n_cards == 0 and not lines:
+        # Original fallback, unchanged: AND matched nothing -> the whole
+        # OR result (same cap as the AND run) replaces it.
+        or_lines, or_seen, or_hits = run_search(
+            con, words, q_or, project, now,
+            max_lines=max_lines, snippet_chars=snippet_chars)
+        if or_lines:
+            return or_lines, or_seen, or_hits, "or"
+        return lines, seen, card_hits, "and"
+    # Weak AND (fewer than MIN_CARDS cards): top up with the OR search's
+    # [card] lines — coverage-ranked, no duplicate session ids — until
+    # MIN_CARDS cards or the OR search is exhausted. max_lines=None: the
+    # whole candidate list is ranked first, so a high-coverage card is
+    # never missed; only what is needed to reach MIN_CARDS is appended.
+    or_lines, _or_seen, _or_hits = run_search(
+        con, words, q_or, project, now,
+        max_lines=None, snippet_chars=snippet_chars)
+    added = 0
+    for l in or_lines:
+        if not l.startswith("[card] "):
+            continue
+        sid = l.split()[1]
+        if sid in seen:
+            continue
+        seen.add(sid)
+        card_hits.append(sid)
+        lines.append(l)
+        added += 1
+        if n_cards + added >= MIN_CARDS:
+            break
+    if not added:
+        return lines, seen, card_hits, "and"
+    return lines, seen, card_hits, "and+or"
+
+
 def main():
     argv = sys.argv[1:]
     project = None
@@ -416,20 +495,18 @@ def main():
     db_path = os.environ.get("LIBRARY_DB") or os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "library.db"
     )
-    q_and = fts_query(" ".join(words))
-    q_or = fts_query(" ".join(words), or_mode=True)
     # default: read-only, no access recorded; --touch is the only writer
     mode = "rw" if touch else "ro"
     con = sqlite3.connect(f"file:{db_path}?mode={mode}", uri=True)
     t0 = time.monotonic()
     now = datetime.datetime.now(datetime.timezone.utc)
-    q_used, (lines, seen, _card_hits) = q_and, run_search(con, words, q_and, project, now)
-    search_mode = "and"
-    if not lines and len(words) > 1:
-        # AND matched nothing: retry with any word (OR), ranked by relevance
-        lines, seen, _card_hits = run_search(con, words, q_or, project, now)
-        if lines:
-            q_used, search_mode = q_or, "or"
+    # The ONE AND→OR decision (top-up rule), shared with the server:
+    # search_with_fallback. mode: and / or / and+or.
+    lines, seen, _card_hits, search_mode = search_with_fallback(
+        con, words, project, now)
+    # The footer names the query form that returned the results; only the
+    # whole-OR fallback (mode "or") reports the OR query.
+    q_used = fts_query(" ".join(words), or_mode=(search_mode == "or"))
 
     ms = (time.monotonic() - t0) * 1000
     if touch and seen:

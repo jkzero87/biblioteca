@@ -295,10 +295,13 @@ def _clip_card(line):
 
 
 def library_search(db, query, project, path=None):
-    """Same two-level logic as src/search.py (delegated to search.run_search):
-    AND first, falling back to any word (OR) when AND finds nothing, with the
-    mode reported in the trailer; records access only for the returned
-    [card] hits (the server is the --touch consumer).
+    """Same two-level logic as src/search.py (delegated to
+    search.search_with_fallback): AND first; a multi-word AND returning
+    fewer than 3 [card] lines is topped up with the coverage-ranked OR
+    search (an AND that finds nothing keeps the original whole-OR
+    fallback), the mode (and / or / and+or) reported in the trailer;
+    records access only for the returned [card] hits (the server is the
+    --touch consumer).
 
     With a path argument the query is ignored and the path answer is built
     instead (_library_search_path): sessions worked inside the path plus the
@@ -318,22 +321,14 @@ def library_search(db, query, project, path=None):
         return tool_error("empty query")
     t0 = time.monotonic()
     con = db.con()
-    q_and = search.fts_query(" ".join(words))
-    q_or = search.fts_query(" ".join(words), or_mode=True)
     now = datetime.datetime.now(datetime.timezone.utc)
-    # max_lines=None: no cap here - the per-card clipping below and
-    # SEARCH_MAX_CARDS decide what is shown; the trailer counts the rest.
-    lines, _seen, card_hits = search.run_search(
-        con, words, q_and, project, now,
+    # The ONE AND→OR decision (top-up rule), shared with the CLI:
+    # search.search_with_fallback. max_lines=None: no cap here - the
+    # per-card clipping below and SEARCH_MAX_CARDS decide what is shown;
+    # the trailer counts the rest.
+    lines, _seen, card_hits, mode = search.search_with_fallback(
+        con, words, project, now,
         max_lines=None, snippet_chars=SEARCH_SNIPPET_CHARS)
-    mode = "and"
-    if not lines and len(words) > 1:
-        # AND matched nothing: retry with any word (OR), ranked by relevance
-        lines, _seen, card_hits = search.run_search(
-            con, words, q_or, project, now,
-            max_lines=None, snippet_chars=SEARCH_SNIPPET_CHARS)
-        if lines:
-            mode = "or"
 
     # access recorded only for returned [card] hits (same as --touch);
     # skipped in read-only mode (it would write)

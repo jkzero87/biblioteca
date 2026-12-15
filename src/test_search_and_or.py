@@ -178,12 +178,16 @@ def test_cli_fallback(test_db):
 
 
 def test_cli_and_first(test_db):
-    """AND matches A only; OR would match A, B, C. Must report A only, and."""
+    """AND matches A only (1 card < MIN_CARDS): the top-up appends the OR
+    cards B and C after it (coverage-ranked, no duplicate ids); the footer
+    reports mode=and+or. (Before the top-up rule this reported A only,
+    mode=and — see test_search_topup.py.)"""
     body, footer = run_cli("de_postgres compose".split(), test_db)
-    assert ids_of(body) == {A_ID}, body
+    ids = [l.split()[1] for l in body if l.startswith("[card] ")]
+    assert ids == [A_ID, B_ID, C_ID], body
     assert all(l.startswith("[card] ") for l in body), body
-    assert footer.startswith("[1 results"), footer
-    assert "mode=and" in footer, footer
+    assert footer.startswith("[3 results"), footer
+    assert "mode=and+or" in footer, footer
 
 
 def test_cli_no_match(test_db):
