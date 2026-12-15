@@ -8,8 +8,10 @@ Every query word is quoted as an FTS5 phrase, so dots and hyphens work
 tokens).
 
 The search runs as AND first (every word must match); if it returns
-nothing, it is re-run as OR (any word matches) with the same ranking, and
-the footer says which query returned the results (mode=and / mode=or).
+nothing, it is re-run as OR (any word matches). In OR mode [card] hits
+rank by query-word coverage (the distinct query terms the card contains)
+first and score second; AND keeps the score-only ranking. The footer says
+which query returned the results (mode=and / mode=or).
 
 Three labels in fixed order — [card] > [familiar] > [searched] — max 5 lines:
   level 1 (recollection): cards_fts over first_message, files_touched,
@@ -50,6 +52,7 @@ logs are never touched.
 import datetime
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -132,6 +135,24 @@ def fts_query(text, or_mode=False):
     """
     joiner = " OR " if or_mode else " "
     return joiner.join('"%s"' % w.replace('"', '""') for w in text.split() if w)
+
+
+# unicode61 splits a word into tokens on every non-alphanumeric character
+# ("_" "/" "." "-" ... are separators), so "is_dropped_path" matches as
+# is+dropped+path and "/tmp" as tmp. Coverage counts query terms this way.
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
+def _query_tokens(words):
+    """Distinct query terms, tokenized the way unicode61 splits them."""
+    out = []
+    seen = set()
+    for w in words:
+        for t in _FTS_TOKEN_RE.findall(w.lower()):
+            if t not in seen:
+                seen.add(t)
+                out.append(t)
+    return out
 
 
 def parse_iso(s):
@@ -234,13 +255,30 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     starts = {}
     terms = [w.lower() for w in words if w]
     projs = [r[0] for r in con.execute("SELECT DISTINCT project FROM cards")]
+    # OR fallback detection: fts_query OR-joins phrases with " OR " (its
+    # or_mode=True). The AND form quotes every word and joins with a plain
+    # space, so a bare " OR " (letters outside quotes) can only come from
+    # the OR joiner — never from a quoted AND query.
+    or_mode = " OR " in q
+    cov_terms = _query_tokens(words)
+
+    def coverage_of(rowid):
+        """# distinct query terms present in this card's cards_fts columns."""
+        k = 0
+        for t in cov_terms:
+            if con.execute(
+                "SELECT 1 FROM cards_fts WHERE cards_fts MATCH ? AND rowid = ?",
+                ('"%s"' % t, rowid)).fetchone():
+                k += 1
+        return k
+
     def start_of(sid):
         if sid not in starts:
             row = con.execute("SELECT start FROM cards WHERE id = ?", (sid,)).fetchone()
             starts[sid] = local_iso(row[0] if row else "")
         return starts[sid]
 
-    def ranked_rows(table, q, project):
+    def ranked_rows(table, q, project, annotate=None, sort_key=None):
         w, params = match_where(table, q, projs, project)
         rows = con.execute(w, params).fetchall()
         scored = []
@@ -248,8 +286,13 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
             if sid in seen:
                 continue
             f = factors(con, sid, rank, now, terms)
-            scored.append((rowid, sid, *f))
-        scored.sort(key=lambda r: (-r[6], r[0]))
+            row = (rowid, sid, *f)
+            if annotate is not None:
+                row = row + (annotate(rowid),)
+            scored.append(row)
+        if sort_key is None:
+            sort_key = lambda r: (-r[6], r[0])
+        scored.sort(key=sort_key)
         return scored[:MAX_CANDIDATES]
 
     # Level 1: cards_fts (recollection)
@@ -258,9 +301,23 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     # the column, and a search must not fail because of it.
     fts_cols = {r[1] for r in con.execute("PRAGMA table_info(cards_fts)")}
     card_fields = [f for f in CARD_FIELDS if f[0] in fts_cols]
-    for rowid, sid, bm25, recency, session_sal, local_sal, score, smap in ranked_rows("cards_fts", q, project):
+    if or_mode:
+        # OR fallback: rank by query-word coverage first, then score.
+        # coverage desc (r[8]), then score desc (r[6]), then rowid as the
+        # deterministic tie-break. Coverage is computed for every match
+        # before truncating, so a high-coverage card is never dropped by a
+        # low score.
+        card_rows = ranked_rows(
+            "cards_fts", q, project, annotate=coverage_of,
+            sort_key=lambda r: (-r[8], -r[6], r[0]))
+    else:
+        card_rows = ranked_rows("cards_fts", q, project)
+    for row in card_rows:
         if max_lines is not None and len(lines) >= max_lines:
             break
+        rowid, sid = row[0], row[1]
+        bm25, recency, session_sal, local_sal, score, smap = row[2:8]
+        cov = row[8] if or_mode else None
         seen.add(sid)
         card_hits.append(sid)
         tags = []
@@ -274,10 +331,11 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
                 if not snip:
                     snip = snippet_of(con, "cards_fts", colidx, rowid, q,
                                      snippet_chars)
+        cov_field = "" if cov is None else "cov=%d/%d " % (cov, len(cov_terms))
         lines.append(
             f"[card] {sid}  {start_of(sid)}  matched={','.join(tags)}  "
             f"bm25={bm25:.2f} recency={recency:.3f} salience={local_sal:.1f} "
-            f"session_sal={session_sal:.1f} score={score:.3f}  {snip}"
+            f"session_sal={session_sal:.1f} {cov_field}score={score:.3f}  {snip}"
         )
 
     # Level 2: familiar_fts (familiarity), skipping already-returned sessions.
