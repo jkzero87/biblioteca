@@ -378,6 +378,13 @@ def library_search(db, query, project, path=None):
 # path query and cached until its mtime/size change. Without the env var or
 # with an unreadable CSV the sessions part is returned alone, plus one line
 # saying the disk index is not available.
+# A RELATIVE path argument (not starting with "/" or "~") is never resolved
+# against a workspace: the session workspace does not reach the server (the
+# launcher fixes the process cwd to this repo, no workspace env var is
+# passed). After the prefix checks, a card matches by SUFFIX: one of its
+# file paths or command path tokens ends with "/" + the relative path; the
+# line is marked "via: suffix" and shows the full matched path(s). A "none"
+# answer for a relative path names the forms tried (_relative_match_path).
 INDEX_CSV_ENV = "BIBLIOTECA_INDEX_CSV"
 PATH_MAX_SESSIONS = 8   # most recent sessions shown for a path
 PATH_MAX_SAME_NAME = 3  # catalog entries shown when the path is not found
@@ -406,6 +413,22 @@ def _match_path(p):
     cwd ("./demo" -> "demo"), keeping the previous behavior."""
     p = os.path.expanduser(p.strip())
     p = os.path.normpath(p)
+    while len(p) > 1 and p.endswith("/"):
+        p = p[:-1]
+    return p
+
+
+def _relative_match_path(path):
+    """For a path argument that does NOT start with "/" or "~": the
+    normalized relative form ("./a//b" -> "a/b"), else None. The session
+    workspace does not reach the server (the launcher fixes the process
+    cwd to the repo and no workspace env var is passed), so a relative
+    path is never resolved against a workspace; it matches sessions by
+    SUFFIX instead (_sessions_under_path, rel)."""
+    s = path.strip()
+    if s.startswith("/") or s.startswith("~"):
+        return None
+    p = os.path.normpath(s)
     while len(p) > 1 and p.endswith("/"):
         p = p[:-1]
     return p
@@ -550,7 +573,32 @@ def _command_path_inside(p, cwd, columns):
     return False
 
 
-def _sessions_under_path(con, p):
+def _command_suffix_tokens(rel, cwd, columns):
+    """The path tokens of a card's commands (same columns and tokenizing as
+    _command_path_inside) that end with "/"+rel. Used for a RELATIVE path
+    argument: each returned token is a full path that can belong to any
+    repo checkout holding that relative path."""
+    suf = "/" + rel
+    out = []
+    for col in columns:
+        if not col:
+            continue
+        try:
+            items = json.loads(col)
+        except (ValueError, TypeError):
+            items = []
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            for tok in _command_tokens(item, cwd):
+                if tok.endswith(suf) and tok not in out:
+                    out.append(tok)
+    return out
+
+
+def _sessions_under_path(con, p, rel=None):
     """Cards whose cwd or any touched file is inside p, most recent first
     (end, falling back to start). A card also counts when one of its bash
     commands carries a path token inside p; such hits are marked via
@@ -559,7 +607,16 @@ def _sessions_under_path(con, p):
     substring of p); every row is verified in Python (cwd component-wise,
     files as a JSON list, command tokens via _command_path_inside), so LIKE
     wildcards in p never leak into the results. Each hit carries the
-    wrote/committed flag from _wrote_or_committed."""
+    wrote/committed flag from _wrote_or_committed.
+
+    rel: the normalized form of p when the path argument was RELATIVE
+    (else None). A relative path is never resolved against a workspace
+    (none reaches the server), so after the checks above a card also
+    matches by SUFFIX: one of its file paths, or one of its command path
+    tokens, ends with "/" + rel. Such hits are marked via "suffix" and
+    carry the full matched path(s) — several repos can hold the same
+    relative path. The substring prefilter above already fetches those
+    rows (a suffix is a substring), so no SQL change is needed."""
     like_esc = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     sql = ("SELECT c.id, c.start, c.end, c.cwd, c.files, c.file_classes,"
            " c.n_writes, c.n_commits, c.bash_commands, c.familiar_terms,"
@@ -599,10 +656,36 @@ def _sessions_under_path(con, p):
                 p, cwd, (bash_commands, familiar_terms)):
             hit = True
             via = "command"
+        matched = None
+        if not hit and rel:
+            # Relative path, no prefix hit: match by SUFFIX. A file path or
+            # a command path token ending with "/" + rel makes the session
+            # match; the full matched path(s) travel with the hit because
+            # several repos can hold the same relative path. Files first,
+            # then commands (same order as the checks above).
+            suf = "/" + rel
+            if files:
+                try:
+                    fl = json.loads(files)
+                except (ValueError, TypeError):
+                    fl = []
+                if isinstance(fl, list):
+                    matched = list(dict.fromkeys(
+                        f for f in fl
+                        if isinstance(f, str) and f.endswith(suf)))
+            if not matched:
+                matched = _command_suffix_tokens(
+                    rel, cwd, (bash_commands, familiar_terms))
+            if matched:
+                hit = True
+                via = "suffix"
         if hit:
-            wrote = _wrote_or_committed(p, files, file_classes, n_writes,
-                                        n_commits, cwd)
-            out.append((sid, start, end, tema, wrote, via))
+            # The wrote/committed flag is measured against the matched
+            # absolute path when the hit came from a suffix match.
+            wrote_p = matched[0] if matched else p
+            wrote = _wrote_or_committed(wrote_p, files, file_classes,
+                                        n_writes, n_commits, cwd)
+            out.append((sid, start, end, tema, wrote, via, matched))
     return out
 
 
@@ -657,10 +740,13 @@ def _catalog_lookup(rows, p):
             "total": len(matches)}
 
 
-def _session_line(sid, start, end, tema, wrote, via=None):
+def _session_line(sid, start, end, tema, wrote, via=None, matched=None):
     """One path-mode session line: local date, tema (clipped), the
     wrote/committed flag and the session id. via="command" marks a hit
-    whose path token came from a bash command (not from cwd/files)."""
+    whose path token came from a bash command (not from cwd/files).
+    via="suffix" marks a RELATIVE-path hit (no prefix match: a stored path
+    ends with "/" + the relative path); the full matched path(s) follow
+    the marker, since several repos can hold the same relative path."""
     date = search.local_date(start or end) or "?"
     title = clip(tema or "", PATH_TITLE_CHARS)
     if not title:
@@ -669,24 +755,36 @@ def _session_line(sid, start, end, tema, wrote, via=None):
         date, title, "yes" if wrote else "no", sid)
     if via:
         line += "  via: %s" % via
+        if via == "suffix" and matched:
+            line += "  " + "  ".join(matched)
     return line
 
 
-def _path_report(p, sessions):
+def _path_report(p, sessions, rel=None):
     """Render the path answer: sessions first, then the disk index part.
     Session dates are the LOCAL date of the UTC card stamp (the zone is
-    named once per answer, in the trailer of _library_search_path)."""
+    named once per answer, in the trailer of _library_search_path). rel:
+    the normalized form of p when the path argument was RELATIVE (else
+    None) — a "none" answer for a relative path names the forms tried."""
     lines = []
     if not sessions:
-        lines.append("Sessions in %s: none" % p)
+        if rel:
+            lines.append(
+                "Sessions in %s: none — the path is RELATIVE and the session "
+                "workspace does not reach the server, so it was not resolved "
+                "against one. Tried: prefix (cwd/files/command tokens inside "
+                "%r) and suffix (stored paths ending in /%s)." % (p, p, rel))
+        else:
+            lines.append("Sessions in %s: none" % p)
     else:
         shown = sessions[:PATH_MAX_SESSIONS]
         head = "Sessions in %s (%d" % (p, len(sessions))
         if len(sessions) > PATH_MAX_SESSIONS:
             head += ", showing %d" % PATH_MAX_SESSIONS
         lines.append(head + "):")
-        for sid, start, end, tema, wrote, via in shown:
-            lines.append(_session_line(sid, start, end, tema, wrote, via))
+        for sid, start, end, tema, wrote, via, matched in shown:
+            lines.append(_session_line(sid, start, end, tema, wrote, via,
+                                       matched))
     # Disk index part: sessions alone + one line when unavailable.
     csv_path = os.environ.get(INDEX_CSV_ENV)
     if not csv_path:
@@ -720,6 +818,7 @@ def _path_report(p, sessions):
 def _library_search_path(db, path):
     display = _norm_path(path)   # shown in the answer, as the user gave it
     p = _match_path(path)        # expanded/normalized for the sessions query
+    rel = _relative_match_path(path)  # relative form: suffix matching
     # Same freshness contract as query mode: refresh first, never fail the
     # search over a refresh failure (skipped in read-only mode).
     if not READONLY:
@@ -729,18 +828,18 @@ def _library_search_path(db, path):
             log("refresh failed, searching stale index: %s" % exc)
     t0 = time.monotonic()
     con = db.con()
-    sessions = _sessions_under_path(con, p)
+    sessions = _sessions_under_path(con, p, rel)
     # Access recorded for the returned sessions (same --touch contract as
     # query mode); skipped in read-only mode (it would write).
     if sessions and not READONLY:
         now = datetime.datetime.now(datetime.timezone.utc)
-        for sid, _start, _end, _tema, _wrote, _via in sessions[:PATH_MAX_SESSIONS]:
+        for sid, _start, _end, _tema, _wrote, _via, _matched in sessions[:PATH_MAX_SESSIONS]:
             con.execute(
                 "UPDATE cards SET access_count = access_count + 1, "
                 "last_accessed = ? WHERE id = ?",
                 (now.strftime("%Y-%m-%dT%H:%M:%S"), sid))
         con.commit()
-    lines = _path_report(display, sessions)
+    lines = _path_report(display, sessions, rel)
     ms = (time.monotonic() - t0) * 1000
     # The zone is named once per answer (trailer), never per session line.
     zone = ", %s" % search.zone_note() if sessions else ""
@@ -766,6 +865,7 @@ def _library_search_path_query(db, query, project, path):
     """
     display = _norm_path(path)   # shown in the answer, as the user gave it
     p = _match_path(path)        # expanded/normalized for the sessions query
+    rel = _relative_match_path(path)  # relative form: suffix matching
     # Same freshness contract as both modes: refresh first, never fail the
     # search over a refresh failure (skipped in read-only mode).
     if not READONLY:
@@ -775,10 +875,11 @@ def _library_search_path_query(db, query, project, path):
             log("refresh failed, searching stale index: %s" % exc)
     t0 = time.monotonic()
     con = db.con()
-    sessions = _sessions_under_path(con, p)
+    sessions = _sessions_under_path(con, p, rel)
     words = query.split()
     now = datetime.datetime.now(datetime.timezone.utc)
-    only_ids = set(sid for sid, _start, _end, _tema, _wrote, _via in sessions)
+    only_ids = set(sid for sid, _start, _end, _tema, _wrote, _via, _matched
+                   in sessions)
     lines, seen, card_hits, mode = search.search_with_fallback(
         con, words, project, now, max_lines=None,
         snippet_chars=SEARCH_SNIPPET_CHARS, only_ids=only_ids)
@@ -809,8 +910,9 @@ def _library_search_path_query(db, query, project, path):
     rest = [s for s in sessions if s[0] not in seen]
     if rest:
         body.append("other sessions in %s:" % display)
-        for sid, start, end, tema, wrote, via in rest:
-            body.append(_session_line(sid, start, end, tema, wrote, via))
+        for sid, start, end, tema, wrote, via, matched in rest:
+            body.append(_session_line(sid, start, end, tema, wrote, via,
+                                      matched))
     ms = (time.monotonic() - t0) * 1000
     # Header mode: path+query. The zone is named once per answer (trailer).
     trailer = ("[path+query: %s, %d results, %d bytes, %.1f ms, project: %s,"
