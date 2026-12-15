@@ -18,6 +18,18 @@ Card fields and their source in the log:
                        whose text does not start with a harness prefix
                        (HARNESS_PREFIXES — harness text is never the user),
                        joined text blocks, truncated to 300 chars
+  last_answer      <- the FINAL visible `assistant/message` text of EACH
+                       TURN (visible_text: 'text' blocks only, never
+                       reasoning or tool calls): the last visible text
+                       before the turn ends (`turn/end`) or before the next
+                       user turn (`user/message` with source.kind == 'user').
+                       Turn answers are stripped, capped per turn to
+                       LAST_ANSWER_TURN_CHARS (8000: first 4000 + last 4000
+                       when longer), joined in order with LAST_ANSWER_JOIN
+                       ("\n\n---\n\n"), and the session total capped to
+                       LAST_ANSWER_SESSION_CHARS (32000) by keeping the most
+                       recent turns. None when the session has no visible
+                       assistant text. Indexed as cards_fts.last_answer.
   files_touched    <- display list, cap 40. Files written/edited (write|edit
                        tool/call args) first, then files only read (read args,
                        tool/result `data.meta.path`/`meta.paths`), chronological
@@ -90,6 +102,14 @@ MAX_FILES = 40
 MAX_COMMANDS = 30
 MAX_COMMIT_HASHES = 20
 FAMILIAR_CMD_CHARS = 300
+# last_answer: the final visible assistant text of EACH turn (not just the
+# session's last one): a session with two tasks holds two findings, and one
+# can sit near the END of a long report. Per-turn cap keeps head + tail;
+# the session cap keeps the most recent turns that fit.
+LAST_ANSWER_TURN_CHARS = 8000
+LAST_ANSWER_TURN_KEEP = 4000
+LAST_ANSWER_SESSION_CHARS = 32000
+LAST_ANSWER_JOIN = "\n\n---\n\n"
 COMMIT_RE = re.compile(r"\[[^\s\]]+ ([0-9a-f]{7,40})\]")
 WRITE_MARKERS = ("sed -i", "tee", " > ", ">>", "mv ", "cp ", "rm ")
 COMMIT_MARKERS = ("git commit", "git push")
@@ -140,6 +160,7 @@ SOURCE_MAP = {
     "end": "observed",
     "cwd": "observed",
     "first_message": "user",
+    "last_answer": "observed",
     "files_touched": "observed",
     "bash_commands": "observed",
     "familiar_terms": "observed",
@@ -265,6 +286,29 @@ def is_retrieval(cmd):
 CLASS_NAMES = ("error", "commit", "write", "read")
 
 
+def cap_turn_answer(text):
+    """Cap ONE turn's final answer: keep the first and the last
+    LAST_ANSWER_TURN_KEEP chars when it is longer than LAST_ANSWER_TURN_CHARS
+    (a finding near the END of a long report must survive, so the tail is
+    kept, not dropped as a pure head cap would)."""
+    if len(text) > LAST_ANSWER_TURN_CHARS:
+        k = LAST_ANSWER_TURN_KEEP
+        return text[:k] + text[-k:]
+    return text
+
+
+def join_turn_answers(turn_answers):
+    """Build last_answer from the per-turn final answers: cap each turn, join
+    in order with LAST_ANSWER_JOIN, then apply the session cap by keeping the
+    most recent turns while the joined text fits LAST_ANSWER_SESSION_CHARS.
+    None when there is no visible assistant text at all."""
+    answers = [cap_turn_answer(t) for t in turn_answers if t and t.strip()]
+    while (len(answers) > 1
+           and len(LAST_ANSWER_JOIN.join(answers)) > LAST_ANSWER_SESSION_CHARS):
+        answers.pop(0)
+    return LAST_ANSWER_JOIN.join(answers) if answers else None
+
+
 def extract_card(path, lines=None):
     card = {
         "id": None,
@@ -273,6 +317,7 @@ def extract_card(path, lines=None):
         "end": None,
         "cwd": None,
         "first_message": None,
+        "last_answer": None,
         "files_touched": [],
         "bash_commands": [],
         "familiar_terms": [],
@@ -294,6 +339,12 @@ def extract_card(path, lines=None):
     n_retrieval = 0           # bash calls that only search (never evidence)
     min_t = max_t = None
     bad_lines = 0
+    # last_answer is built per TURN: current_turn_answer holds the last
+    # visible assistant text seen in the turn being read; it is flushed into
+    # turn_answers (in order) at each turn boundary (turn/end or the next
+    # user turn), and once more at end of log.
+    turn_answers = []
+    current_turn_answer = None
     if lines is None:
         lines = iter_lines(path)
     for line in lines:
@@ -321,13 +372,40 @@ def extract_card(path, lines=None):
             card["id"] = ev.get("id") or card["id"]
             card["cwd"] = ev.get("cwd")
         elif et == "user/message":
-            if not card["first_message"] and data.get("source", {}).get("kind") == "user":
+            kind = data.get("source", {}).get("kind")
+            if kind == "user":
+                # a real user turn starts here: the previous turn is over, so
+                # its last visible assistant text is that turn's answer
+                # (harness kinds — agent-instructions, runtime-context,
+                # time-context, compact-checkpoint, todo-restore — are not
+                # user turns and never flush)
+                if current_turn_answer is not None:
+                    turn_answers.append(current_turn_answer)
+                    current_turn_answer = None
+            if not card["first_message"] and kind == "user":
                 text = text_of(data.get("content"))
                 # harness text (HARNESS_PREFIXES) is never the user, and an
                 # empty text (an image-only message) says nothing: neither
                 # fills first_message; the next non-empty user message does
                 if text.strip() and not starts_with_harness_prefix(text):
                     card["first_message"] = text[:300]
+        elif et == "assistant/message":
+            # The agent's conclusions within the CURRENT turn: the last
+            # visible assistant text is that turn's answer, flushed into
+            # turn_answers at the turn boundary (build_index indexes the
+            # joined field in cards_fts). visible_text excludes reasoning and
+            # tool-call blocks, so a reasoning-only or tool-call-only message
+            # never overwrites the turn's answer; whitespace-only messages
+            # say nothing either.
+            m = data.get("message") if isinstance(data.get("message"), dict) else {}
+            text = visible_text(m)
+            if text.strip():
+                current_turn_answer = text.strip()
+        elif et == "turn/end":
+            # the turn is over: its last visible assistant text is final
+            if current_turn_answer is not None:
+                turn_answers.append(current_turn_answer)
+                current_turn_answer = None
         elif et == "tool/call":
             card["tool_call_count"] += 1
             name = data.get("name")
@@ -403,6 +481,12 @@ def extract_card(path, lines=None):
                 for m in COMMIT_RE.finditer(content):
                     if m.group(1) not in commits and len(commits) < MAX_COMMIT_HASHES:
                         commits[m.group(1)] = None
+    # the last turn may have no turn/end (the log ends inside it): flush its
+    # pending answer, then build last_answer = each turn's final answer,
+    # capped per turn and for the session, joined in order
+    if current_turn_answer is not None:
+        turn_answers.append(current_turn_answer)
+    card["last_answer"] = join_turn_answers(turn_answers)
     if card["id"] is None:
         raise ValueError("no `session` event with id found in log")
     # ms epoch -> ISO UTC

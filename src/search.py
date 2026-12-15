@@ -119,6 +119,7 @@ CARD_FIELDS = (
     ("files_text", 2, "files_touched"),
     ("commands_text", 3, "bash_commands"),
     ("cwd_text", 4, "cwd"),
+    ("last_answer", 5, "last_answer"),
 )
 
 
@@ -252,6 +253,11 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
         return scored[:MAX_CANDIDATES]
 
     # Level 1: cards_fts (recollection)
+    # Only label columns cards_fts actually has: a db that predates
+    # last_answer (not yet migrated by build_index.ensure_last_answer) lacks
+    # the column, and a search must not fail because of it.
+    fts_cols = {r[1] for r in con.execute("PRAGMA table_info(cards_fts)")}
+    card_fields = [f for f in CARD_FIELDS if f[0] in fts_cols]
     for rowid, sid, bm25, recency, session_sal, local_sal, score, smap in ranked_rows("cards_fts", q, project):
         if max_lines is not None and len(lines) >= max_lines:
             break
@@ -259,7 +265,7 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
         card_hits.append(sid)
         tags = []
         snip = ""
-        for name, colidx, smap_key in CARD_FIELDS:
+        for name, colidx, smap_key in card_fields:
             hit = con.execute(
                 f"SELECT 1 FROM cards_fts WHERE {name} MATCH ? AND rowid = ?", (q, rowid)
             ).fetchone()

@@ -13,8 +13,10 @@ card_node, card_embedding or card_merge. Card ids are session ids
 
 Two FTS5 tables (unchanged from Phase 2 option B):
   cards_fts    - recollection: first_message, files_touched, bash_commands,
-                 cwd (bash_commands never contains retrieval commands — see
-                 extract.is_retrieval; searching is not evidence)
+                 cwd, last_answer (bash_commands never contains retrieval
+                 commands — see extract.is_retrieval; searching is not
+                 evidence; last_answer is the session's last visible
+                 assistant text, extract.py)
   familiar_fts - familiarity: familiar_terms (lossless, no cap, retrieval
                  included)
 
@@ -133,8 +135,10 @@ def preserved_rows(db_path, keep_ids):
 
     Raises sqlite3.Error if the old db cannot be read (callers must abort)
     and ValueError if its cards columns do not match SCHEMA, since rows are
-    copied positionally. FTS rows are kept only for ids whose card row is
-    kept, so no orphan FTS entries survive a rebuild.
+    copied positionally. A db that predates the appended last_answer column
+    is not an error: its rows are kept and padded with NULL (cards) / ""
+    (cards_fts) for the missing column. FTS rows are kept only for ids whose
+    card row is kept, so no orphan FTS entries survive a rebuild.
     """
     if not os.path.exists(db_path):
         return [], [], []
@@ -147,15 +151,27 @@ def preserved_rows(db_path, keep_ids):
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         cols = [r[1] for r in con.execute("PRAGMA table_info(cards)")]
-        if cols != expected:
+        if cols == expected:
+            rows = [r for r in con.execute("SELECT * FROM cards")
+                    if r[0] not in keep_ids]
+        elif cols == expected[:-1]:
+            # db predates the appended last_answer column: same columns in
+            # the same order, so rows copy positionally, padded with NULL
+            rows = [tuple(r) + (None,)
+                    for r in con.execute("SELECT * FROM cards")
+                    if r[0] not in keep_ids]
+        else:
             raise ValueError(
                 "cards columns %s != current schema %s" % (cols, expected))
-        rows = [r for r in con.execute("SELECT * FROM cards")
-                if r[0] not in keep_ids]
         ids = {r[0] for r in rows}
-        fts = [r for r in con.execute(
-            "SELECT id, first_message, files_text, commands_text, cwd_text "
-            "FROM cards_fts") if r[0] in ids]
+        # cards_fts: keep the columns the db has, in CARDS_FTS_COLUMNS order;
+        # a missing column can only be the appended last_answer (trailing),
+        # so the kept rows pad with "" positionally
+        fts_have = [r[1] for r in con.execute("PRAGMA table_info(cards_fts)")]
+        sel = [c for c in CARDS_FTS_COLUMNS if c in fts_have]
+        pad = ("",) * (len(CARDS_FTS_COLUMNS) - len(sel))
+        fts = [tuple(r) + pad for r in con.execute(
+            "SELECT %s FROM cards_fts" % ", ".join(sel)) if r[0] in ids]
         fam = [r for r in con.execute(
             "SELECT id, terms_text FROM familiar_fts") if r[0] in ids]
     finally:
@@ -187,12 +203,15 @@ CREATE TABLE IF NOT EXISTS cards (
     project TEXT,
     last_accessed TEXT,
     access_count INTEGER,
-    source_map TEXT
+    source_map TEXT,
+    last_answer TEXT
 );
 -- recollection: curated, capped display fields (+ cwd path components,
--- so a project name like "jira-rag" matches /home/jkzero/jira-rag)
+-- so a project name like "jira-rag" matches /home/jkzero/jira-rag;
+-- + last_answer: the session's last visible assistant text, extract.py)
 CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
-    id, first_message, files_text, commands_text, cwd_text, tokenize='unicode61'
+    id, first_message, files_text, commands_text, cwd_text, last_answer,
+    tokenize='unicode61'
 );
 -- familiarity: lossless per-session term list
 CREATE VIRTUAL TABLE IF NOT EXISTS familiar_fts USING fts5(
@@ -207,14 +226,75 @@ def create_schema(con):
     con.executescript(SCHEMA)
 
 
+# cards_fts column order (SCHEMA); kept as a list so ensure_last_answer and
+# preserved_rows can compare an existing db against it positionally.
+CARDS_FTS_COLUMNS = ("id", "first_message", "files_text", "commands_text",
+                     "cwd_text", "last_answer")
+
+
+def _json_list(text):
+    """A JSON array column -> list ([] when empty or unparseable)."""
+    try:
+        v = json.loads(text) if text else []
+    except (ValueError, TypeError):
+        return []
+    return v if isinstance(v, list) else []
+
+
+def ensure_last_answer(con):
+    """Schema guard for dbs that predate the last_answer column (idempotent).
+
+    A rebuild writes a fresh temp db with the current SCHEMA, so this only
+    fires for an existing db that is inserted into directly (refresh).
+    cards gains the column with ALTER TABLE (appended at the end, its
+    SCHEMA position); cards_fts cannot take a column (fts5 has no ADD
+    COLUMN), so it is rebuilt from cards when the column is missing.
+    No-op on a current db or when there is no cards table yet
+    (create_schema makes the current one).
+    """
+    cards_cols = [r[1] for r in con.execute("PRAGMA table_info(cards)")]
+    if not cards_cols:
+        return
+    fts_cols = [r[1] for r in con.execute("PRAGMA table_info(cards_fts)")]
+    if cards_cols[-1] == "last_answer" and fts_cols[-1:] == ["last_answer"]:
+        return
+    if "last_answer" not in cards_cols:
+        con.execute("ALTER TABLE cards ADD COLUMN last_answer TEXT")
+    # fts5 has no ADD COLUMN: rebuild cards_fts from cards
+    con.execute("DROP TABLE IF EXISTS cards_fts_rebuild")
+    con.execute("CREATE VIRTUAL TABLE cards_fts_rebuild USING fts5("
+                "id, first_message, files_text, commands_text, cwd_text, "
+                "last_answer, tokenize='unicode61')")
+    rows = []
+    for cid, fm, files, bcmds, cwd, la in con.execute(
+            "SELECT id, first_message, files, bash_commands, cwd, "
+            "last_answer FROM cards"):
+        rows.append((
+            cid,
+            # same harness filter insert_card applies to new cards
+            "" if extract.starts_with_harness_prefix(fm) else (fm or ""),
+            " ".join(_json_list(files)),
+            "\n".join(_json_list(bcmds)),
+            cwd or "",
+            la or "",
+        ))
+    con.executemany("INSERT INTO cards_fts_rebuild VALUES (?,?,?,?,?,?)", rows)
+    if fts_cols:
+        con.execute("DROP TABLE cards_fts")
+    con.execute("ALTER TABLE cards_fts_rebuild RENAME TO cards_fts")
+
+
 def insert_card(con, c, project, la, ac):
     """Insert one card row plus its two FTS rows.
 
     Harness text is never indexed as user text (extract.HARNESS_PREFIXES):
     such first_message values are stored in cards but empty in cards_fts.
+    An existing db that predates last_answer is migrated first
+    (ensure_last_answer), so refresh can insert into it directly.
     """
+    ensure_last_answer(con)
     con.execute(
-        "INSERT INTO cards VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO cards VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             c["id"],
             c["source"],
@@ -239,18 +319,20 @@ def insert_card(con, c, project, la, ac):
             la,
             ac,
             json.dumps(c.get("source_map", {})),
+            c.get("last_answer"),
         ),
     )
     fm = c.get("first_message")
     fm_fts = "" if extract.starts_with_harness_prefix(fm) else (fm or "")
     con.execute(
-        "INSERT INTO cards_fts VALUES (?,?,?,?,?)",
+        "INSERT INTO cards_fts VALUES (?,?,?,?,?,?)",
         (
             c["id"],
             fm_fts,
             " ".join(c.get("files_touched", [])),
             "\n".join(c.get("bash_commands", [])),
             c.get("cwd") or "",
+            c.get("last_answer") or "",
         ),
     )
     con.execute(
@@ -349,8 +431,8 @@ def main():
               file=sys.stderr)
     if kept_cards:
         con.executemany("INSERT INTO cards VALUES ("
-                        + ",".join(["?"] * 23) + ")", kept_cards)
-        con.executemany("INSERT INTO cards_fts VALUES (?,?,?,?,?)", kept_fts)
+                        + ",".join(["?"] * 24) + ")", kept_cards)
+        con.executemany("INSERT INTO cards_fts VALUES (?,?,?,?,?,?)", kept_fts)
         con.executemany("INSERT INTO familiar_fts VALUES (?,?)", kept_fam)
     con.commit()
     # Carry the topic-tree tables (renamed from `kept` so it cannot clash
