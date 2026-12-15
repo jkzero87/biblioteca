@@ -497,24 +497,95 @@ def _wrote_or_committed(p, files_json, file_classes_json, n_writes,
     return (n_writes or 0) > 0                         # (c)
 
 
+# Command tokenizing for path membership (see _command_tokens): split on
+# whitespace and shell separators (; | && > <), then strip quotes and a
+# leading NAME= assignment from each token.
+_CMD_SPLIT_RE = re.compile(r"[\s;|&<>]+")
+_CMD_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(.*)$")
+
+
+def _command_tokens(cmd, cwd):
+    """Yield the path tokens of one bash command: split on whitespace and
+    shell separators, strip quotes and a leading NAME= assignment, expand a
+    leading ~ (os.path.expanduser), and resolve relative tokens against the
+    card's cwd (a token that stays relative with no cwd is yielded as-is)."""
+    for tok in _CMD_SPLIT_RE.split(cmd):
+        if not tok:
+            continue
+        tok = tok.replace("'", "").replace('"', "")
+        m = _CMD_ASSIGN_RE.match(tok)
+        if m:
+            tok = m.group(1)
+        if not tok:
+            continue
+        if tok.startswith("~"):
+            tok = os.path.expanduser(tok)
+        if not tok.startswith("/") and cwd:
+            tok = os.path.join(cwd, tok)
+        yield tok
+
+
+def _command_path_inside(p, cwd, columns):
+    """True when one of a card's stored commands carries a path token
+    inside p (component-wise, like files). `columns` are the card's JSON
+    command lists as stored: bash_commands (the salience display list) and
+    familiar_terms (the lossless store, which keeps commands the display
+    list drops, e.g. retrieval segments); each entry is one command and is
+    tokenized by _command_tokens."""
+    for col in columns:
+        if not col:
+            continue
+        try:
+            items = json.loads(col)
+        except (ValueError, TypeError):
+            items = []
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            for tok in _command_tokens(item, cwd):
+                if _inside(tok, p):
+                    return True
+    return False
+
+
 def _sessions_under_path(con, p):
     """Cards whose cwd or any touched file is inside p, most recent first
-    (end, falling back to start). The SQL LIKE prefilter only narrows the
-    scan; every row is verified in Python (cwd component-wise, files as a
-    JSON list), so LIKE wildcards in p never leak into the results. Each
-    hit carries the wrote/committed flag from _wrote_or_committed."""
+    (end, falling back to start). A card also counts when one of its bash
+    commands carries a path token inside p; such hits are marked via
+    "command" in the session line. The SQL LIKE prefilter only narrows the
+    scan (command columns also match the ~ form of p, as the home-relative
+    substring of p); every row is verified in Python (cwd component-wise,
+    files as a JSON list, command tokens via _command_path_inside), so LIKE
+    wildcards in p never leak into the results. Each hit carries the
+    wrote/committed flag from _wrote_or_committed."""
     like_esc = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    rows = con.execute(
-        "SELECT c.id, c.start, c.end, c.cwd, c.files, c.file_classes,"
-        " c.n_writes, c.n_commits, s.tema"
-        " FROM cards c LEFT JOIN session_summary s ON s.card_id = c.id"
-        " WHERE c.cwd = ? OR c.cwd LIKE ? ESCAPE '\\' OR c.files LIKE ?"
-        " ESCAPE '\\'"
-        " ORDER BY COALESCE(c.end, c.start) DESC, c.id",
-        (p, like_esc + "/%", "%" + like_esc + "%")).fetchall()
+    sql = ("SELECT c.id, c.start, c.end, c.cwd, c.files, c.file_classes,"
+           " c.n_writes, c.n_commits, c.bash_commands, c.familiar_terms,"
+           " s.tema"
+           " FROM cards c LEFT JOIN session_summary s ON s.card_id = c.id"
+           " WHERE c.cwd = ? OR c.cwd LIKE ? ESCAPE '\\' OR c.files LIKE ?"
+           " ESCAPE '\\' OR c.bash_commands LIKE ? ESCAPE '\\' OR"
+           " c.familiar_terms LIKE ? ESCAPE '\\'")
+    params = [p, like_esc + "/%", "%" + like_esc + "%",
+              "%" + like_esc + "%", "%" + like_esc + "%"]
+    # Commands often write p with a leading ~ ("~/X/..."); the prefilter
+    # also matches p's home-relative substring so those rows are fetched
+    # (Python verification still decides membership).
+    home = os.path.expanduser("~")
+    if p != home and p.startswith(home + "/"):
+        rel = p[len(home) + 1:]
+        rel_esc = rel.replace("\\", "\\\\").replace("%", "\\%")\
+                     .replace("_", "\\_")
+        sql += (" OR c.bash_commands LIKE ? ESCAPE '\\' OR"
+                " c.familiar_terms LIKE ? ESCAPE '\\'")
+        params += ["%" + rel_esc + "%", "%" + rel_esc + "%"]
+    sql += " ORDER BY COALESCE(c.end, c.start) DESC, c.id"
+    rows = con.execute(sql, params).fetchall()
     out = []
     for (sid, start, end, cwd, files, file_classes,
-         n_writes, n_commits, tema) in rows:
+         n_writes, n_commits, bash_commands, familiar_terms, tema) in rows:
         hit = _inside(cwd or "", p)
         if not hit and files:
             try:
@@ -523,10 +594,15 @@ def _sessions_under_path(con, p):
                 fl = []
             hit = isinstance(fl, list) and any(
                 isinstance(f, str) and _inside(f, p) for f in fl)
+        via = None
+        if not hit and _command_path_inside(
+                p, cwd, (bash_commands, familiar_terms)):
+            hit = True
+            via = "command"
         if hit:
             wrote = _wrote_or_committed(p, files, file_classes, n_writes,
                                         n_commits, cwd)
-            out.append((sid, start, end, tema, wrote))
+            out.append((sid, start, end, tema, wrote, via))
     return out
 
 
@@ -581,15 +657,19 @@ def _catalog_lookup(rows, p):
             "total": len(matches)}
 
 
-def _session_line(sid, start, end, tema, wrote):
+def _session_line(sid, start, end, tema, wrote, via=None):
     """One path-mode session line: local date, tema (clipped), the
-    wrote/committed flag and the session id."""
+    wrote/committed flag and the session id. via="command" marks a hit
+    whose path token came from a bash command (not from cwd/files)."""
     date = search.local_date(start or end) or "?"
     title = clip(tema or "", PATH_TITLE_CHARS)
     if not title:
         title = "(no title)"
-    return "- %s  %s  wrote/committed: %s  %s" % (
+    line = "- %s  %s  wrote/committed: %s  %s" % (
         date, title, "yes" if wrote else "no", sid)
+    if via:
+        line += "  via: %s" % via
+    return line
 
 
 def _path_report(p, sessions):
@@ -605,8 +685,8 @@ def _path_report(p, sessions):
         if len(sessions) > PATH_MAX_SESSIONS:
             head += ", showing %d" % PATH_MAX_SESSIONS
         lines.append(head + "):")
-        for sid, start, end, tema, wrote in shown:
-            lines.append(_session_line(sid, start, end, tema, wrote))
+        for sid, start, end, tema, wrote, via in shown:
+            lines.append(_session_line(sid, start, end, tema, wrote, via))
     # Disk index part: sessions alone + one line when unavailable.
     csv_path = os.environ.get(INDEX_CSV_ENV)
     if not csv_path:
@@ -654,7 +734,7 @@ def _library_search_path(db, path):
     # query mode); skipped in read-only mode (it would write).
     if sessions and not READONLY:
         now = datetime.datetime.now(datetime.timezone.utc)
-        for sid, _start, _end, _tema, _wrote in sessions[:PATH_MAX_SESSIONS]:
+        for sid, _start, _end, _tema, _wrote, _via in sessions[:PATH_MAX_SESSIONS]:
             con.execute(
                 "UPDATE cards SET access_count = access_count + 1, "
                 "last_accessed = ? WHERE id = ?",
@@ -698,7 +778,7 @@ def _library_search_path_query(db, query, project, path):
     sessions = _sessions_under_path(con, p)
     words = query.split()
     now = datetime.datetime.now(datetime.timezone.utc)
-    only_ids = set(sid for sid, _start, _end, _tema, _wrote in sessions)
+    only_ids = set(sid for sid, _start, _end, _tema, _wrote, _via in sessions)
     lines, seen, card_hits, mode = search.search_with_fallback(
         con, words, project, now, max_lines=None,
         snippet_chars=SEARCH_SNIPPET_CHARS, only_ids=only_ids)
@@ -729,8 +809,8 @@ def _library_search_path_query(db, query, project, path):
     rest = [s for s in sessions if s[0] not in seen]
     if rest:
         body.append("other sessions in %s:" % display)
-        for sid, start, end, tema, wrote in rest:
-            body.append(_session_line(sid, start, end, tema, wrote))
+        for sid, start, end, tema, wrote, via in rest:
+            body.append(_session_line(sid, start, end, tema, wrote, via))
     ms = (time.monotonic() - t0) * 1000
     # Header mode: path+query. The zone is named once per answer (trailer).
     trailer = ("[path+query: %s, %d results, %d bytes, %.1f ms, project: %s,"
