@@ -169,7 +169,7 @@ class BrowseTest(unittest.TestCase):
         self.assertIn("leaf, %d cards" % total, lines[0])
         room = library_server.BROWSE_MAX_LINES - 1  # header takes one line
         expected_shown = total if total <= room else room - 1
-        card_lines = [l for l in lines if l.startswith("session-")]
+        card_lines = [l for l in lines if l.startswith(("session-", "claude-code-"))]
         self.assertEqual(len(card_lines), expected_shown)
         if total > room:  # cap hit: the trailer must count the hidden ones
             self.assertRegex(lines[-1],
@@ -181,7 +181,7 @@ class BrowseTest(unittest.TestCase):
             parts = l.split("  ", 2)
             self.assertEqual(len(parts), 3, l)
             cid, date, summary = parts
-            self.assertTrue(cid.startswith("session-"))
+            self.assertTrue(cid.startswith(("session-", "claude-code-")))
             self.assertRegex(date, r"^(\d{4}-\d{2}-\d{2}|-)$")
             self.assertLessEqual(len(summary), library_server.BROWSE_SUMMARY_CHARS)
             shown_ids.add(cid)
@@ -200,7 +200,7 @@ class BrowseTest(unittest.TestCase):
             text = self.browse(big_slug)
             lines = text.split("\n")
             self.assertEqual(len(lines), library_server.BROWSE_MAX_LINES)
-            card_lines = [l for l in lines if l.startswith("session-")]
+            card_lines = [l for l in lines if l.startswith(("session-", "claude-code-"))]
             self.assertEqual(len(card_lines), room - 1)
             self.assertRegex(lines[-1],
                              r"\(%d hidden, %d-line cap\)"
