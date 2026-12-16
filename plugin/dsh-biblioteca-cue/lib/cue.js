@@ -341,3 +341,42 @@ export function mapaAlreadyInjected(events) {
   }
   return false;
 }
+
+/** Source kind of the injected perfil-only messages; also the key the once-per-session check reads back from the log. */
+export const PERFIL_SOURCE_KIND = "biblioteca-perfil";
+
+/**
+ * Logged source of an injected perfil-only message (perfil without a place map): a `notice` with a one-line summary
+ * and the text's size and cost.
+ * @param {string} text - the perfil text that was appended.
+ * @param {number} ms - how long the perfil command took.
+ * @returns {{kind: string, form: "notice", summary: string, chars: number, ms: number}} the source.
+ */
+export function perfilSource(text, ms) {
+  return { kind: PERFIL_SOURCE_KIND, form: "notice", summary: "perfil", chars: text.length, ms };
+}
+
+/**
+ * Whether perfil lines were already injected in a session, read from its logged perfil messages.
+ * @param {Iterable<object>} events - the session's logged events.
+ * @returns {boolean} true when any logged user message carries the `biblioteca-perfil` source kind.
+ */
+export function perfilAlreadyInjected(events) {
+  for (const event of events) {
+    if (event?.type !== "user/message" || event.data?.source?.kind !== PERFIL_SOURCE_KIND) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Logged source of a combined session-start message (perfil lines above a place map): it keeps the
+ * `biblioteca-mapa` kind so the once-per-session read-back and the map measurements keep working; chars and ms
+ * are the map's.
+ * @param {number} mapaChars - the map text's length.
+ * @param {number} ms - how long the map command took.
+ * @returns {{kind: string, form: "notice", summary: string, chars: number, ms: number}} the source.
+ */
+export function perfilMapaSource(mapaChars, ms) {
+  return { kind: MAPA_SOURCE_KIND, form: "notice", summary: "perfil + place map", chars: mapaChars, ms };
+}

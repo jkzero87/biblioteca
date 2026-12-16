@@ -42,6 +42,24 @@ When `mapaNow` is set, the first step of a session also runs `ses mapa-now --cwd
 
 A `mapaNow` without an absolute `bin`, or with a non-positive `budget` or `timeoutMs`, fails at load.
 
+## Session profile (optional)
+
+When `perfil` is set, the same once-per-session injection also carries the `ses perfil` output (~0.9 s; the binary defaults `--days 60 --budget 150`): three lines — header, projects by session count, file types. The lines ride first, in the same message as the place map (`source.kind: "biblioteca-mapa"`, summary `perfil + place map`), or alone as `source.kind: "biblioteca-perfil"` when `mapaNow` is off. The output is cached in `~/.cache/biblioteca/perfil.txt` under a `# YYYY-MM-DD` date line: a same-day (local date) cache is reused without running the binary; a stale cache is replaced by a fresh run, which rewrites the cache. Absent, the feature is off. A run that fails or times out only logs `biblioteca-cue: perfil failed (...)`; the turn continues and the place map still injects.
+
+```yaml
+- id: biblioteca-cue
+  name: dsh-biblioteca-cue
+  config:
+    dbPath: /home/jkzero/biblioteca/data/library.db
+    minIdf: 5.0
+    perfil:
+      bin: /home/jkzero/rust-lab/target/release/ses   # absolute, required when perfil is present
+      args: [perfil]                                  # array of strings, default [perfil]
+      timeoutMs: 2000                                 # positive integer, default 2000
+```
+
+A `perfil` without an absolute `bin`, with a non-string `args` entry, or with a non-positive `timeoutMs`, fails at load.
+
 ## Dry run
 
 `node tools/dry_run.mjs --min-idf 4.0,5.0 --until 2026-11-23T13:31:00` runs the same selection over the Desktop session logs since 2026-11-08, read-only, and prints cue counts and examples.
