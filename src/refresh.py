@@ -4,18 +4,34 @@
 Re-index only the session logs whose size or mtime changed since they were
 last indexed (table indexed_logs in data/library.db), or that were never
 indexed. Each such session is re-extracted by extract.extract_card, cut at
-its last completed turn (a turn/end after the last user message): a turn
-still in progress is left out, so the session currently running is never
-indexed while it runs. The indexed_logs row also records in_progress: True
-when the log ends with a turn/start not followed by a turn/end (rule A),
-and search leaves those sessions out of every result, so a session never
-finds itself — not even through an earlier completed turn. The card row
-and its two FTS rows are replaced in one transaction;
+its last completed turn (a turn/end after the last user message). The
+indexed_logs row records in_progress with three values:
+
+  0  the log's last turn is complete: the full card is indexed and
+     searchable, as always;
+  1  the log ends with a turn/start not followed by a turn/end (rule A)
+     and the session has compacted nothing away: the card is built from
+     the completed turns but search leaves the session out of every
+     result, so a session never finds itself — not even through an
+     earlier completed turn;
+  2  the log ends with a turn in progress BUT it has compaction/summary
+     events (rule C): the card is built from ONLY the compacted-away
+     events — the union of their data.shadowedSeqs, the seq numbers the
+     compaction replaced and the model no longer sees, plus the session
+     event extract_card needs. A running session can then recover what
+     the compaction removed from its context, but never finds the part
+     still in context. in_progress=2 cards are searchable like any
+     other; only in_progress=1 is left out.
+
+When the turn ends, the next refresh rebuilds the full card and writes 0.
+The card row and its two FTS rows are replaced in one transaction;
 last_accessed/access_count are carried over from the old card.
 A session with no completed turn is skipped and NOT recorded in
-indexed_logs, so the next refresh retries it. A log still being written
-(zstd stream without EOF within 10 s) is treated the same way: skipped,
-retried next refresh - so a refresh never blocks behind an active session.
+indexed_logs, so the next refresh retries it — unless rule C applies (a
+shadowed union is non-empty), which writes the shadowed-only card and
+in_progress=2. A log still being written (zstd stream without EOF within
+10 s) is treated the same way as no completed turn: skipped, retried
+next refresh - so a refresh never blocks behind an active session.
 
 Claude Code session logs (extract_cc.find_cc_logs, task 9.2) go through the
 same indexed_logs size/mtime check, but are read plain (no zstd) and without
@@ -88,10 +104,14 @@ def _cutoff_lines(path, timeout=ZSTD_TIMEOUT):
     `timeout` seconds (the session is still being written): either way the
     session is left out and the next refresh retries it.
 
-    Returns (lines, in_progress): `lines` as above (None when left out),
+    Returns (lines, in_progress, full): `lines` as above (None when left
+    out),
     `in_progress` True when the last turn/start comes after the last
     turn/end (or there is a turn/start and no turn/end) — a turn still in
-    progress at the end of the log (rule A); False otherwise.
+    progress at the end of the log (rule A); False otherwise. `full` is
+    the complete line list when the stream reached EOF, None when it timed
+    out (no reliable event list): rule C reads it to find the
+    compacted-away events of a running session.
     """
     proc = subprocess.Popen(
         ["zstd", "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE
@@ -131,7 +151,8 @@ def _cutoff_lines(path, timeout=ZSTD_TIMEOUT):
         worker.join()
         proc.stdout.close()
         proc.stderr.close()
-        return None, _in_progress(state)
+        # stream never reached EOF: no reliable full read for rule C
+        return None, _in_progress(state), None
     rc = proc.wait()
     err = proc.stderr.read().decode("utf-8", "replace").strip()[:200]
     proc.stdout.close()
@@ -140,8 +161,8 @@ def _cutoff_lines(path, timeout=ZSTD_TIMEOUT):
         raise RuntimeError("zstd exit %d: %s" % (rc, err))
     last = state["last"]
     if last is None:
-        return None, _in_progress(state)
-    return lines[: last + 1], _in_progress(state)
+        return None, _in_progress(state), lines
+    return lines[: last + 1], _in_progress(state), lines
 
 
 def _in_progress(state):
@@ -150,6 +171,48 @@ def _in_progress(state):
     return bool(state["last_start"] is not None
                 and (state["last_end"] is None
                      or state["last_end"] < state["last_start"]))
+
+
+def _shadowed_union(lines):
+    """Rule C: the union of data.shadowedSeqs over every compaction/summary
+    event in `lines` — the seq numbers the harness's compactions replaced:
+    the model no longer sees them, which is exactly what the agent may need
+    to recover. Empty set when the log has no compaction, or when `lines`
+    is None (a stream that timed out has no reliable event list)."""
+    union = set()
+    for line in lines or []:
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(ev, dict) or ev.get("type") != "compaction/summary":
+            continue
+        data = ev.get("data")
+        if not isinstance(data, dict):
+            continue
+        ss = data.get("shadowedSeqs")
+        if isinstance(ss, list):
+            union.update(s for s in ss if isinstance(s, int))
+    return union
+
+
+def _shadowed_lines(lines, shadowed):
+    """The log lines whose top-level seq is in `shadowed`, plus the log's
+    `session` event(s): extract_card needs them — its `id` is the card id
+    and it raises without a session event; `cwd` feeds project assignment.
+    Nothing else is added: every other card field must come from the
+    compacted-away events alone (rule C)."""
+    out = []
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "session" or ev.get("seq") in shadowed:
+            out.append(line)
+    return out
 
 
 def _path_like(term):
@@ -202,16 +265,34 @@ def refresh(db=DB_PATH):
                 batch.append((path, st, card, 0))  # CC logs keep 0
                 continue
             try:
-                upto, in_progress = _cutoff_lines(path)
+                upto, in_progress, full = _cutoff_lines(path)
             except Exception:
                 continue
-            if upto is None:
+            # in_progress values written below: 0 complete log, 1 rule A
+            # (running, nothing compacted away — left out of search),
+            # 2 rule C (running, card covers only the compacted-away part —
+            # searchable).
+            flag = 0
+            card_lines = upto
+            if in_progress:
+                shadowed = _shadowed_union(full)
+                if shadowed:
+                    # rule C: index ONLY the compacted-away events
+                    card_lines = _shadowed_lines(full, shadowed)
+                    flag = 2
+                elif upto is None:
+                    # rule A with nothing compacted away and no completed
+                    # turn: skip, retry next refresh (today's behavior)
+                    continue
+                else:
+                    flag = 1  # rule A: card from completed turns, excluded
+            elif upto is None:
                 continue  # no completed turn: skip, retry next refresh
             try:
-                card = extract.extract_card(path, lines=upto)
+                card = extract.extract_card(path, lines=card_lines)
             except Exception:
                 continue
-            batch.append((path, st, card, in_progress))
+            batch.append((path, st, card, flag))
         if batch:
             batch.sort(key=lambda t: (t[2].get("start") or "", t[2]["id"]))
             batch_ids = set(t[2]["id"] for t in batch)
@@ -233,7 +314,7 @@ def refresh(db=DB_PATH):
             now = datetime.datetime.now(datetime.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
             con.execute("BEGIN IMMEDIATE")
-            for path, st, card, in_progress in batch:
+            for path, st, card, flag in batch:
                 sid = card["id"]
                 paths = card.pop("_paths", set())
                 card["n_new_files"] = len(paths - seen)
@@ -260,7 +341,7 @@ def refresh(db=DB_PATH):
                     " (path, session_id, size, mtime, indexed_at, in_progress)"
                     " VALUES (?,?,?,?,?,?)",
                     (path, sid, st.st_size, st.st_mtime, now,
-                     1 if in_progress else 0))
+                     flag))
                 n_updated += 1
             con.commit()
     con.close()

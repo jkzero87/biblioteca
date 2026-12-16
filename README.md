@@ -31,8 +31,11 @@ prompt, and the original logs are never modified
 - **Self-refresh** — the server re-extracts only the logs whose size/mtime changed, at
   startup and before every search, cutting each log at its last completed turn. A log
   whose last turn is still in progress is recorded `in_progress` and its session is
-  left out of every search result, so a session never finds itself — not even through
-  an earlier completed turn; when the turn ends the next refresh brings it back.
+  left out of every search result — unless compaction has removed part of it, so a
+  session never finds itself — not even through an earlier completed turn; when the
+  turn ends the next refresh brings it back. In a session still running, only the part
+  already removed by compaction is searchable, so the agent can recover what it no
+  longer sees but never finds what it still has in context.
   `library_search` calls and results are search acts: their arguments and results are
   never indexed, so search results never echo back into the index.
   ([`src/refresh.py:4-12`](src/refresh.py), [`src/library_server.py:229-234,867-873`](src/library_server.py))

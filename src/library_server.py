@@ -830,8 +830,9 @@ def _library_search_path(db, path):
     t0 = time.monotonic()
     con = db.con()
     sessions = _sessions_under_path(con, p, rel)
-    # Rule A: sessions whose source log has a turn in progress are left
-    # out of path-mode answers too, before the report and the only_ids.
+    # Rule A: in_progress=1 sessions are left out of path-mode answers
+    # too, before the report and the only_ids (in_progress=2, rule C, is
+    # searchable: its card covers only the compacted-away part).
     excluded = search.in_progress_sids(con)
     sessions = [s for s in sessions if s[0] not in excluded]
     # Access recorded for the returned sessions (same --touch contract as
@@ -881,8 +882,9 @@ def _library_search_path_query(db, query, project, path):
     t0 = time.monotonic()
     con = db.con()
     sessions = _sessions_under_path(con, p, rel)
-    # Rule A: sessions whose source log has a turn in progress are left
-    # out before the restricted search and the "other sessions" list.
+    # Rule A: in_progress=1 sessions are left out before the restricted
+    # search and the "other sessions" list (in_progress=2, rule C, is
+    # searchable).
     excluded = search.in_progress_sids(con)
     sessions = [s for s in sessions if s[0] not in excluded]
     words = query.split()

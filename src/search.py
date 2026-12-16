@@ -181,14 +181,18 @@ def doc_freq(con, tokens):
 
 
 def in_progress_sids(con):
-    """Card ids whose source log has a turn in progress (rule A).
+    """Card ids that search must leave out: the in_progress=1 logs (rule A).
 
     refresh() records in_progress=1 in indexed_logs for every log whose
-    last turn/start is not followed by a turn/end; the sessions of such
-    logs are left out of every search result BEFORE ranking and clipping
-    (a session must never find itself while it runs, and a half-written
-    session must not outrank completed ones). Empty set when indexed_logs
-    (or the column) is missing — older or fixture dbs exclude nothing.
+    last turn/start is not followed by a turn/end AND that has compacted
+    nothing away; the sessions of such logs are left out of every search
+    result BEFORE ranking and clipping (a session must never find itself
+    while it runs, and a half-written session must not outrank completed
+    ones). in_progress=2 (rule C: a running session whose card covers only
+    the compacted-away part) is NOT excluded — those cards are searchable
+    like any other. Only in_progress = 1 is ever excluded here. Empty set
+    when indexed_logs (or the column) is missing — older or fixture dbs
+    exclude nothing.
     """
     try:
         cols = {r[1] for r in con.execute("PRAGMA table_info(indexed_logs)")}
@@ -311,8 +315,9 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     starts = {}
     terms = [w.lower() for w in words if w]
     projs = [r[0] for r in con.execute("SELECT DISTINCT project FROM cards")]
-    # Rule A: sessions whose source log has a turn in progress are left
-    # out before ranking and clipping (both levels, every mode).
+    # Rule A: in_progress=1 sessions are left out before ranking and
+    # clipping (both levels, every mode); in_progress=2 (rule C: a running
+    # session whose card covers only the compacted-away part) is not.
     excluded = in_progress_sids(con)
     # OR fallback detection: fts_query OR-joins phrases with " OR " (its
     # or_mode=True). The AND form quotes every word and joins with a plain

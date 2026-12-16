@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Rule A + rule B (2026-12-16): sessions with a turn in progress, and
-library_search results that must never enter the index.
+"""Rule A + rule B + rule C (2026-12-16): sessions with a turn in progress,
+library_search results that must never enter the index, and the
+compacted-away part of a running session.
 
 Rule A — a session must never find itself in library_search. refresh()
 records in_progress=1 in indexed_logs for every log whose last turn/start
@@ -25,6 +26,28 @@ indexed, so search results never echo back into the index.
   e) a log whose only mention of a rare word is inside a library_search
      tool/result does not surface that word (before the fix the word
      entered the index through the result's meta paths and result text).
+
+Rule C — in a session with a turn in progress, only the part already
+removed by compaction is searchable. dsh logs mark compaction with
+compaction/summary events whose data carries shadowedSeqs: the seq
+numbers of the events the summary replaced, which the model no longer
+sees. refresh() collects their union over the log: an empty union keeps
+rule A's behavior (in_progress=1, left out of search); otherwise the
+card is built from ONLY the log lines whose top-level seq is in the
+union (plus the session event extract_card needs) and the row is written
+in_progress=2 — searchable like any card; search excludes in_progress=1
+only. When the turn ends, the next refresh rebuilds the full card and
+writes 0.
+
+  f) an in-progress log with a compaction whose shadowedSeqs cover an
+     early turn (rare word A) and a later unshadowed turn (rare word B):
+     A finds the card, B does not; in_progress = 2;
+  g) the same log after its final turn/end and refresh: A and B both
+     find it; in_progress = 0;
+  h) an in-progress log with no compaction: still not returned,
+     in_progress = 1 (case b keeps passing);
+  i) a library_search tool/result inside the shadowed part is still not
+     indexed (rule B applies inside it).
 
 Hermetic: fixture logs and a fake db in a temp directory; never touches
 data/library.db.
@@ -93,6 +116,51 @@ def append_to_log(path, events):
                           stdout=subprocess.PIPE, check=True)
     with open(path, "wb") as f:
         f.write(proc.stdout)
+
+
+def seq_ev(seq, et, t, **fields):
+    """An event with a top-level seq: the real dsh logs number every event
+    except the session event, and rule C matches shadowedSeqs against
+    those seq values."""
+    ev = {"type": et, "seq": seq, "time": t}
+    ev.update(fields)
+    return ev
+
+
+def seq_user_msg(seq, text, t):
+    return seq_ev(seq, "user/message", t,
+                  data={"source": {"kind": "user"},
+                        "content": [{"type": "text", "text": text}]})
+
+
+def seq_assistant_msg(seq, text, t):
+    return seq_ev(seq, "assistant/message", t,
+                  data={"message": {"role": "assistant",
+                                    "content": [{"type": "text",
+                                                 "text": text}]}})
+
+
+def compaction_summary(seq, t, shadowed):
+    """A compaction/summary event like the harness's: data.shadowedRange
+    and data.shadowedSeqs carry the seq numbers the compaction replaced.
+    Rule C reads shadowedSeqs only — never the summary text."""
+    return seq_ev(seq, "compaction/summary", t,
+                  data={"compactionId": "test-compaction",
+                        "shadowedRange": {"start": min(shadowed),
+                                          "end": max(shadowed)},
+                        "shadowedSeqs": shadowed,
+                        "summary": "not read by rule C"})
+
+
+def checkpoint_msg(seq, t):
+    """The compact-checkpoint user/message the harness writes right after a
+    compaction/summary (data.source.kind == 'compact-checkpoint')."""
+    return seq_ev(seq, "user/message", t,
+                  data={"source": {"kind": "compact-checkpoint",
+                                   "compactionId": "test-compaction"},
+                        "content": [{"type": "text",
+                                     "text": "This is an automatically "
+                                             "generated summary"}]})
 
 
 def search_hits(db, *words):
@@ -256,5 +324,152 @@ def test_e_library_search_result_not_indexed(monkeypatch):
     assert hits == [A_ID], (lines, hits)
     # ... but the rare word that only existed inside the library_search
     # result is not indexed (rule B)
+    lines, hits = search_hits(db, RARE)
+    assert lines == [] and hits == [], (lines, hits)
+
+
+def test_f_running_with_compaction_indexes_shadowed_part_only(monkeypatch):
+    """(f) rule C: a session with a turn in progress AND a compaction —
+    the card is built from ONLY the compacted-away events. The rare word
+    A, inside the shadowed early turn, IS findable; the rare word B, in
+    the later unshadowed turn still in context, is NOT; in_progress = 2."""
+    A = "zzalphavault"
+    B = "zzbetavault"
+    tmp = tempfile.mkdtemp(prefix="libtest-tip-f-")
+    root, _path, db = fixture(tmp, [
+        session_event(A_ID),                       # no seq, like the real logs
+        seq_ev(1, "turn/start", T0),
+        seq_user_msg(2, "%s fixtures early turn" % A, T0 + 1),
+        seq_ev(3, "turn/end", T0 + 2),
+        compaction_summary(4, T0 + 3, [1, 2, 3]),
+        checkpoint_msg(5, T0 + 4),
+        seq_ev(6, "turn/start", T0 + 5),
+        seq_user_msg(7, "%s fixtures later turn" % B, T0 + 6),
+        seq_assistant_msg(8, "still working on %s" % B, T0 + 7),
+        # no turn/end: the second turn is in progress
+    ])
+    monkeypatch.setattr(extract, "DEFAULT_ROOT", root)
+    monkeypatch.setattr(build_index, "find_git_repos", lambda: [])
+    refresh.refresh(db)
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT count(*) FROM cards").fetchone()[0] == 1
+    assert con.execute(
+        "SELECT in_progress FROM indexed_logs").fetchone()[0] == 2
+    con.close()
+    # the shadowed early turn IS searchable ...
+    lines, hits = search_hits(db, A)
+    assert hits == [A_ID], (lines, hits)
+    # ... the unshadowed turn still in context is NOT
+    lines, hits = search_hits(db, B)
+    assert lines == [] and hits == [], (lines, hits)
+
+
+def test_g_after_final_turn_end_full_card_searchable(monkeypatch):
+    """(g) the same log after its final turn/end: the next refresh rebuilds
+    the FULL card, in_progress goes to 0, and both the shadowed word A and
+    the former in-context word B are findable."""
+    A = "zzalphavault"
+    B = "zzbetavault"
+    tmp = tempfile.mkdtemp(prefix="libtest-tip-g-")
+    root, path, db = fixture(tmp, [
+        session_event(A_ID),
+        seq_ev(1, "turn/start", T0),
+        seq_user_msg(2, "%s fixtures early turn" % A, T0 + 1),
+        seq_ev(3, "turn/end", T0 + 2),
+        compaction_summary(4, T0 + 3, [1, 2, 3]),
+        checkpoint_msg(5, T0 + 4),
+        seq_ev(6, "turn/start", T0 + 5),
+        seq_user_msg(7, "%s fixtures later turn" % B, T0 + 6),
+        seq_assistant_msg(8, "still working on %s" % B, T0 + 7),
+    ])
+    monkeypatch.setattr(extract, "DEFAULT_ROOT", root)
+    monkeypatch.setattr(build_index, "find_git_repos", lambda: [])
+    refresh.refresh(db)
+    # in progress: only the shadowed part is findable
+    lines, hits = search_hits(db, B)
+    assert lines == [] and hits == [], (lines, hits)
+    # the turn completes: the next refresh rebuilds the full card
+    append_to_log(path, [turn_end(T0 + 8)])
+    refresh.refresh(db)
+    con = sqlite3.connect(db)
+    assert con.execute(
+        "SELECT in_progress FROM indexed_logs").fetchone()[0] == 0
+    con.close()
+    lines, hits = search_hits(db, A)
+    assert hits == [A_ID], (lines, hits)
+    lines, hits = search_hits(db, B)
+    assert hits == [A_ID], (lines, hits)
+
+
+def test_h_running_without_compaction_still_left_out(monkeypatch):
+    """(h) a running session with no compaction keeps rule A's behavior:
+    in_progress = 1 and nothing is returned — not even the completed
+    turn's words (case b must keep passing)."""
+    tmp = tempfile.mkdtemp(prefix="libtest-tip-h-")
+    root, _path, db = fixture(tmp, [
+        session_event(A_ID),
+        turn_start(T0), user_msg("zzcompleted fixtures one", T0 + 1),
+        turn_end(T0 + 2),
+        turn_start(T0 + 3), user_msg("second turn working", T0 + 4)])
+    monkeypatch.setattr(extract, "DEFAULT_ROOT", root)
+    monkeypatch.setattr(build_index, "find_git_repos", lambda: [])
+    refresh.refresh(db)
+    con = sqlite3.connect(db)
+    # the completed turn IS cut in and indexed ...
+    assert con.execute("SELECT count(*) FROM cards").fetchone()[0] == 1
+    # ... but no compaction: rule A's flag, and the session stays out
+    assert con.execute(
+        "SELECT in_progress FROM indexed_logs").fetchone()[0] == 1
+    con.close()
+    lines, hits = search_hits(db, "zzcompleted")
+    assert lines == [] and hits == [], (lines, hits)
+
+
+def test_i_library_search_result_in_shadowed_part_not_indexed(monkeypatch):
+    """(i) rule B still applies inside the shadowed part: a library_search
+    call and its result among the shadowed seqs are never indexed — the
+    rare word exists only in the call's arguments and the result (its text
+    and meta paths) and does not surface. The rest of the shadowed part
+    IS findable, so the miss is rule B, not an absent card."""
+    RARE = "zzquuxdeep"
+    tmp = tempfile.mkdtemp(prefix="libtest-tip-i-")
+    root, _path, db = fixture(tmp, [
+        session_event(A_ID),
+        seq_ev(1, "turn/start", T0),
+        seq_user_msg(2, "fixtures zzshadowedpart shadowed part", T0 + 1),
+        seq_ev(3, "tool/call", T0 + 2,
+               data={"turn": 1, "step": 1,
+                     "name": extract.LIBRARY_SEARCH_TOOL,
+                     "arguments": json.dumps({"query": RARE}),
+                     "callId": "call_sd1"}),
+        seq_ev(4, "tool/result", T0 + 3,
+               data={"turn": 1, "step": 1,
+                     "message": {
+                         "role": "tool",
+                         "toolCallId": "call_sd1",
+                         "source": {"kind": "tool", "callId": "call_sd1"},
+                         "content": [{"type": "text",
+                                      "text": "[card] session-other ... %s ..."
+                                              % RARE}]},
+                     "meta": {"paths": ["/srv/%s/data/" % RARE]}}),
+        seq_ev(5, "turn/end", T0 + 4),
+        compaction_summary(6, T0 + 5, [1, 2, 3, 4, 5]),
+        checkpoint_msg(7, T0 + 6),
+        seq_ev(8, "turn/start", T0 + 7),
+        seq_user_msg(9, "second turn working", T0 + 8),
+        # no turn/end: in progress
+    ])
+    monkeypatch.setattr(extract, "DEFAULT_ROOT", root)
+    monkeypatch.setattr(build_index, "find_git_repos", lambda: [])
+    refresh.refresh(db)
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT count(*) FROM cards").fetchone()[0] == 1
+    assert con.execute(
+        "SELECT in_progress FROM indexed_logs").fetchone()[0] == 2
+    con.close()
+    # the card exists: a word of the shadowed part is findable ...
+    lines, hits = search_hits(db, "zzshadowedpart")
+    assert hits == [A_ID], (lines, hits)
+    # ... but the library_search act inside it is never indexed (rule B)
     lines, hits = search_hits(db, RARE)
     assert lines == [] and hits == [], (lines, hits)
