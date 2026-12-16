@@ -1456,23 +1456,38 @@ def library_open(db, sid, query, cache, from_seq=None, at=None):
     if query is None or query == "":
         return _serve(sid, "\n".join(_outline_text(events, header, OUTLINE_CHAR_CAP, sid)) + "\n")
 
-    # --- anchor search: a query narrows the window to the highest-class
-    # matching event
+    # --- anchor search: a query narrows the window to the event that covers
+    # the most query terms (coverage first, event class only breaks ties).
+    # A term present in more than 50% of the session's events is common and
+    # does not count towards coverage — the same idea as the search coverage
+    # of commit 09343ad; when every term is common, all of them count.
+    # Events with no counted term are never anchors; a full tie keeps the
+    # earliest event (the old behaviour).
     terms = [w.lower() for w in (query or "").split() if w]
-    best = None  # (index, event, rank)
+    hays = [(e.get("text", "") + e.get("cmd", "") + e.get("result", "")).lower()
+            for e in events]
+    counted = terms
+    if terms:
+        total = len(events)
+        freq = {t: sum(1 for h in hays if t in h) for t in terms}
+        counted = [t for t in terms if freq[t] * 2 <= total]
+        if not counted:
+            counted = terms  # every term is common: count them all
+    best = None  # (index, event, coverage, rank)
     for i, e in enumerate(events):
         rank = CLASS_RANK[event_class(e)]
+        cov = 0
         if terms:
-            hay = (e.get("text", "") + e.get("cmd", "") + e.get("result", "")).lower()
-            if not any(t in hay for t in terms):
-                continue
-        if best is None or rank > best[2]:
-            best = (i, e, rank)
+            cov = sum(1 for t in counted if t in hays[i])
+            if cov == 0:
+                continue  # only common (or no) terms: never an anchor
+        if best is None or (cov, rank) > (best[2], best[3]):
+            best = (i, e, cov, rank)
     if best is None:
         return tool_error(
             "no event in %s contains any of: %s" % (sid, ", ".join(terms))
         )
-    idx, anchor, rank = best
+    idx, anchor = best[0], best[1]
 
     out = [header]
     if idx > 0:
