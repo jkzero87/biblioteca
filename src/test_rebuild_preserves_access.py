@@ -104,7 +104,7 @@ def test_refresh_preserves_stamps():
     orig = (extract.find_logs, extract.extract_card,
             refresh._cutoff_lines, build_index.find_git_repos)
     extract.find_logs = lambda root, projects: [log]
-    refresh._cutoff_lines = lambda path, timeout=10.0: ["line"]
+    refresh._cutoff_lines = lambda path, timeout=10.0: (["line"], False)
     extract.extract_card = lambda path, lines=None: dict(a2)
     build_index.find_git_repos = lambda: []
     try:

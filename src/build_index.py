@@ -404,7 +404,9 @@ def seed_indexed_logs(con):
     the same discovery is used here, so the seeded paths are exactly the ones
     refresh() compares. One row per card whose log is on disk: path = card
     source, session_id = card id, size/mtime = os.stat now, indexed_at = now
-    (same UTC format as refresh). Claude Code logs are seeded too (task 9.3):
+    (same UTC format as refresh); in_progress = 0 (seeding does not read the
+    log — refresh writes the real value whenever it re-reads a changed log).
+    Claude Code logs are seeded too (task 9.3):
     one row per live log from extract_cc.find_cc_logs() whose card
     ("claude-code-" + the file stem) is in this db — without it the first
     live search after a rebuild would re-index all 81 CC logs at once. The
@@ -418,6 +420,7 @@ def seed_indexed_logs(con):
     cc_logs = extract_cc.find_cc_logs()
     cc_paths = set(cc_logs)
     con.execute(refresh.INDEXED_SCHEMA)
+    refresh.migrate_indexed_logs(con)
     now = datetime.datetime.now(datetime.timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ")
     seeded = cc_seeded = no_live_log = 0
@@ -432,8 +435,10 @@ def seed_indexed_logs(con):
         except OSError:
             no_live_log += 1
             continue
-        con.execute("INSERT OR REPLACE INTO indexed_logs VALUES (?,?,?,?,?)",
-                    (source, sid, st.st_size, st.st_mtime, now))
+        con.execute("INSERT OR REPLACE INTO indexed_logs"
+                    " (path, session_id, size, mtime, indexed_at, in_progress)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (source, sid, st.st_size, st.st_mtime, now, 0))
         seeded += 1
     card_ids = set(sid for (sid,) in con.execute("SELECT id FROM cards"))
     for path in cc_logs:
@@ -444,8 +449,10 @@ def seed_indexed_logs(con):
             st = os.stat(path)
         except OSError:
             continue
-        con.execute("INSERT OR REPLACE INTO indexed_logs VALUES (?,?,?,?,?)",
-                    (path, cid, st.st_size, st.st_mtime, now))
+        con.execute("INSERT OR REPLACE INTO indexed_logs"
+                    " (path, session_id, size, mtime, indexed_at, in_progress)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (path, cid, st.st_size, st.st_mtime, now, 0))
         cc_seeded += 1
     # Commit here, not in main(): the inserts run in an implicit transaction
     # that a bare con.close() would roll back (carry_tree only commits when

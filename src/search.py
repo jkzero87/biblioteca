@@ -180,6 +180,31 @@ def doc_freq(con, tokens):
         ('"%s"' % t,)).fetchone()[0] for t in tokens}
 
 
+def in_progress_sids(con):
+    """Card ids whose source log has a turn in progress (rule A).
+
+    refresh() records in_progress=1 in indexed_logs for every log whose
+    last turn/start is not followed by a turn/end; the sessions of such
+    logs are left out of every search result BEFORE ranking and clipping
+    (a session must never find itself while it runs, and a half-written
+    session must not outrank completed ones). Empty set when indexed_logs
+    (or the column) is missing — older or fixture dbs exclude nothing.
+    """
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(indexed_logs)")}
+    except sqlite3.Error:
+        return set()
+    if "in_progress" not in cols:
+        return set()
+    paths = [r[0] for r in con.execute(
+        "SELECT path FROM indexed_logs WHERE in_progress = 1")]
+    if not paths:
+        return set()
+    marks = ",".join("?" * len(paths))
+    return {r[0] for r in con.execute(
+        "SELECT id FROM cards WHERE source IN (%s)" % marks, paths)}
+
+
 def parse_iso(s):
     return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%S").replace(
         tzinfo=datetime.timezone.utc
@@ -286,6 +311,9 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
     starts = {}
     terms = [w.lower() for w in words if w]
     projs = [r[0] for r in con.execute("SELECT DISTINCT project FROM cards")]
+    # Rule A: sessions whose source log has a turn in progress are left
+    # out before ranking and clipping (both levels, every mode).
+    excluded = in_progress_sids(con)
     # OR fallback detection: fts_query OR-joins phrases with " OR " (its
     # or_mode=True). The AND form quotes every word and joins with a plain
     # space, so a bare " OR " (letters outside quotes) can only come from
@@ -334,6 +362,8 @@ def run_search(con, words, q, project, now, max_lines=MAX_LINES,
         for rowid, sid, rank in rows:
             if sid in seen:
                 continue
+            if sid in excluded:
+                continue  # rule A: source log has a turn in progress
             if only_ids is not None and sid not in only_ids:
                 continue  # restricted search: not one of the given session ids
             f = factors(con, sid, rank, now, terms)

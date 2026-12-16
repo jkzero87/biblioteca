@@ -49,6 +49,9 @@ Card fields and their source in the log:
                        tool/result `data.meta.path`/`meta.paths`, plus every
                        distinct bash command (each truncated to 300 chars),
                        INCLUDING retrieval commands. First-seen order.
+                       Rule B: never from a library_search tool/call args
+                       or from a library_search tool/result (see
+                       LIBRARY_SEARCH_TOOL below).
                        Feeds the familiarity FTS table.
   familiar_classes <- one class per familiar_terms entry, same order
                        (fix pass 2): 'write'/'read' for file paths (written
@@ -61,7 +64,8 @@ Card fields and their source in the log:
   tool_call_count  <- count of `tool/call` events
   error_count      <- count of `tool/result` with data.message.isError == true
   commit_hashes    <- regex `[branch <sha>]` in non-error tool results
-                       (first-seen order, cap 20)
+                       (first-seen order, cap 20; never from a
+                       library_search tool/result — rule B)
   n_writes         <- count of `write`/`edit` tool/call events that carry a
                        file_path/path argument (one per event, not per file)
   n_commits        <- len(commit_hashes)
@@ -133,6 +137,15 @@ FIND_NAME_FLAGS = ("-name", "-iname", "-path")
 # Tool calls that search the filesystem: their path args are retrieval
 # acts, like a shell grep (remembered, never evidence).
 SEARCH_TOOLS = ("grep", "glob")
+
+# Rule B (2026-12-16): a library_search call and its result are search
+# acts, like retrieval: neither the tool-call arguments nor the tool
+# result are indexed — search results must never echo back into the
+# index. The name is the one dsh logs carry on tool/call events
+# (data.name); a tool/result is dropped when its toolCallId matches a
+# library_search call (tool/result events carry no tool name).
+LIBRARY_SEARCH_TOOL = "mcp__biblioteca__library_search"
+
 # Events that define the card's start/end: real activity only. Bookkeeping
 # events (session end-seed, step/end, turn/end, workspace/changes, ...) are
 # written at session close and would stretch the card's end days past the
@@ -464,6 +477,8 @@ def extract_card(path, lines=None):
                                # that produced it (fix pass 2)
     bash_calls = []           # (full_command, callId) in chronological order
     call_errors = {}          # callId -> True if any result isError
+    search_calls = set()      # callIds of library_search tool/call events
+                              # (rule B: their results are never indexed)
     commits = OrderedDict()
     paths_seen = set()        # every file path in this session (n_new_files)
     n_writes = 0              # write/edit tool calls carrying a path
@@ -551,40 +566,47 @@ def extract_card(path, lines=None):
             if cid is None:
                 cid = data.get("callId")
             call_id = str(cid) if cid is not None else None
-            # every file path in call args feeds the lossless familiarity list
-            for k in ("file_path", "path"):
-                v = args.get(k)
-                if isinstance(v, str) and v and v not in familiar:
-                    familiar[v] = None
-                    # grep/glob search the filesystem: their path arg is a
-                    # retrieval act (never evidence); other tools just read
-                    arg_cls[v] = "retrieval" if name in SEARCH_TOOLS else "read"
-            if name == "bash":
-                cmd = args.get("command", "")
-                if isinstance(cmd, str):
-                    bash_calls.append((cmd, call_id))
-                    if is_retrieval(cmd):
-                        n_retrieval += 1
-                    # familiar_terms is lossless: retrieval stays here
-                    if cmd[:FAMILIAR_CMD_CHARS] not in familiar:
-                        familiar[cmd[:FAMILIAR_CMD_CHARS]] = None
-            if name in FILE_TOOLS:
-                got_path = False
+            if name == LIBRARY_SEARCH_TOOL:
+                # Rule B: a library_search call's arguments (query, path)
+                # are search acts — never indexed. Remember the callId so
+                # its tool/result is dropped too (results carry no name).
+                if call_id is not None:
+                    search_calls.add(call_id)
+            else:
+                # every file path in call args feeds the lossless familiarity list
                 for k in ("file_path", "path"):
                     v = args.get(k)
-                    if not isinstance(v, str) or not v:
-                        continue
-                    got_path = True
-                    paths_seen.add(v)
-                    if name in WRITE_TOOLS:
-                        if v not in written:
-                            written[v] = None
-                            readonly.pop(v, None)
-                    else:
-                        if v not in readonly:
-                            readonly[v] = None
-                if name in WRITE_TOOLS and got_path:
-                    n_writes += 1
+                    if isinstance(v, str) and v and v not in familiar:
+                        familiar[v] = None
+                        # grep/glob search the filesystem: their path arg is a
+                        # retrieval act (never evidence); other tools just read
+                        arg_cls[v] = "retrieval" if name in SEARCH_TOOLS else "read"
+                if name == "bash":
+                    cmd = args.get("command", "")
+                    if isinstance(cmd, str):
+                        bash_calls.append((cmd, call_id))
+                        if is_retrieval(cmd):
+                            n_retrieval += 1
+                        # familiar_terms is lossless: retrieval stays here
+                        if cmd[:FAMILIAR_CMD_CHARS] not in familiar:
+                            familiar[cmd[:FAMILIAR_CMD_CHARS]] = None
+                if name in FILE_TOOLS:
+                    got_path = False
+                    for k in ("file_path", "path"):
+                        v = args.get(k)
+                        if not isinstance(v, str) or not v:
+                            continue
+                        got_path = True
+                        paths_seen.add(v)
+                        if name in WRITE_TOOLS:
+                            if v not in written:
+                                written[v] = None
+                                readonly.pop(v, None)
+                        else:
+                            if v not in readonly:
+                                readonly[v] = None
+                    if name in WRITE_TOOLS and got_path:
+                        n_writes += 1
         elif et == "tool/result":
             msg = data.get("message") if isinstance(data.get("message"), dict) else {}
             cid = msg.get("toolCallId")
@@ -594,6 +616,11 @@ def extract_card(path, lines=None):
                 card["error_count"] += 1
                 if cid is not None:
                     call_errors[str(cid)] = True
+            if cid is not None and str(cid) in search_calls:
+                # Rule B: a library_search result is never indexed (its
+                # text would echo search results back into the index):
+                # skip its meta path(s) and its commit-hash scan.
+                continue
             meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
             v = meta.get("path")
             if isinstance(v, str) and v:

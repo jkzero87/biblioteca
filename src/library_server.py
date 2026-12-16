@@ -830,6 +830,10 @@ def _library_search_path(db, path):
     t0 = time.monotonic()
     con = db.con()
     sessions = _sessions_under_path(con, p, rel)
+    # Rule A: sessions whose source log has a turn in progress are left
+    # out of path-mode answers too, before the report and the only_ids.
+    excluded = search.in_progress_sids(con)
+    sessions = [s for s in sessions if s[0] not in excluded]
     # Access recorded for the returned sessions (same --touch contract as
     # query mode); skipped in read-only mode (it would write).
     if sessions and not READONLY:
@@ -877,6 +881,10 @@ def _library_search_path_query(db, query, project, path):
     t0 = time.monotonic()
     con = db.con()
     sessions = _sessions_under_path(con, p, rel)
+    # Rule A: sessions whose source log has a turn in progress are left
+    # out before the restricted search and the "other sessions" list.
+    excluded = search.in_progress_sids(con)
+    sessions = [s for s in sessions if s[0] not in excluded]
     words = query.split()
     now = datetime.datetime.now(datetime.timezone.utc)
     only_ids = set(sid for sid, _start, _end, _tema, _wrote, _via, _matched

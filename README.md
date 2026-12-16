@@ -29,8 +29,12 @@ prompt, and the original logs are never modified
   window.
   ([`src/library_server.py:44-52,101-129,273-282`](src/library_server.py))
 - **Self-refresh** — the server re-extracts only the logs whose size/mtime changed, at
-  startup and before every search, cutting each log at its last completed turn, so a
-  session never finds itself.
+  startup and before every search, cutting each log at its last completed turn. A log
+  whose last turn is still in progress is recorded `in_progress` and its session is
+  left out of every search result, so a session never finds itself — not even through
+  an earlier completed turn; when the turn ends the next refresh brings it back.
+  `library_search` calls and results are search acts: their arguments and results are
+  never indexed, so search results never echo back into the index.
   ([`src/refresh.py:4-12`](src/refresh.py), [`src/library_server.py:229-234,867-873`](src/library_server.py))
 - **Pull-based** — a fixed cue line in the system prompt (~40 tokens) tells the agent
   the library exists; the agent searches when useful. No auto-injection, ever.
