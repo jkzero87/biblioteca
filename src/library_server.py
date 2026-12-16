@@ -38,6 +38,7 @@ import threading
 import time
 
 import extract
+import extract_cc
 import refresh
 import search
 
@@ -929,21 +930,30 @@ def _library_search_path_query(db, query, project, path):
 # ---------------------------------------------------------------- open
 
 def decode_session(path, cache):
-    """Decompress with zstd -dc; LRU cache of the last 8 decoded sessions."""
+    """Decompress with zstd -dc; LRU cache of the last 8 decoded sessions.
+
+    Plain Claude Code logs (path ends with ".jsonl", the source of the
+    claude-code-<stem> cards) are not zstd session logs: they are read as
+    UTF-8 text and parsed with parse_cc_events, which returns the same
+    event shapes as parse_events."""
     st = os.stat(path)
     key = (st.st_dev, st.st_ino, st.st_mtime_ns)
     if key in cache:
         cache.move_to_end(key)
         return cache[key]
-    proc = subprocess.run(
-        ["zstd", "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            "zstd exit %d: %s"
-            % (proc.returncode, proc.stderr.decode("utf-8", "replace")[:200])
+    if path.endswith(".jsonl"):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            events = parse_cc_events(f.read())
+    else:
+        proc = subprocess.run(
+            ["zstd", "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
-    events = parse_events(proc.stdout.decode("utf-8", "replace"))
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "zstd exit %d: %s"
+                % (proc.returncode, proc.stderr.decode("utf-8", "replace")[:200])
+            )
+        events = parse_events(proc.stdout.decode("utf-8", "replace"))
     cache[key] = events
     cache.move_to_end(key)
     while len(cache) > 8:
@@ -1002,6 +1012,78 @@ def parse_events(text):
             if e is not None:
                 e["result"] = extract.text_of(m.get("content"))
                 e["is_error"] = m.get("isError") is True
+    return events
+
+
+def parse_cc_events(text):
+    """Parse a plain Claude Code session log (.jsonl) into the SAME event
+    shapes parse_events returns, with seq = the 1-based line number.
+
+    Log format (extract_cc): every line is a JSON object with a top-level
+    "type"; only "user" and "assistant" lines matter, every other type is
+    bookkeeping and is skipped. A "user" line is a real prompt when
+    extract_cc._user_line_kind says "human" (pasted-content wrapper tags
+    stripped), or a tool result when it carries "tool_result" blocks (they
+    fill the matching tool_use event); a "assistant" line carries "text",
+    "thinking" and "tool_use" blocks: the joined text blocks become one
+    assistant event (only when non-empty, the parse_events rule), each
+    tool_use block a tool event (Bash -> name "bash" + input.command, other
+    tools json.dumps of their input). "thinking" blocks are never rendered."""
+    events = []
+    calls = {}  # tool_use id -> tool event awaiting its result
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        m = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        content = m.get("content")
+        if t == "user":
+            kind = extract_cc._user_line_kind(ev)
+            if kind == "human":
+                events.append({"kind": "user", "seq": n,
+                               "text": extract_cc.strip_paste_wrappers(
+                                   extract.text_of(content))})
+            elif kind == "tool_result":
+                if isinstance(content, list):
+                    for b in content:
+                        if not isinstance(b, dict) or b.get("type") != "tool_result":
+                            continue
+                        e = calls.get(str(b.get("tool_use_id")))
+                        if e is not None:
+                            e["result"] = extract.text_of(b.get("content"))
+                            e["is_error"] = b.get("is_error") is True
+        elif t == "assistant":
+            # visible text first (the joined "text" blocks), then the
+            # tool_use blocks: an assistant line with text + tool calls
+            # renders text before the observed call, like the log reads
+            text = extract.visible_text(m)
+            if text.strip():
+                events.append({"kind": "assistant", "seq": n, "text": text})
+            if isinstance(content, list):
+                for b in content:
+                    if not isinstance(b, dict) or b.get("type") != "tool_use":
+                        continue  # "thinking" blocks and anything else: never shown
+                    name = b.get("name")
+                    inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                    if name == "Bash":
+                        cmd = inp.get("command")
+                        cmd = cmd if isinstance(cmd, str) else ""
+                    else:
+                        cmd = json.dumps(inp, ensure_ascii=False)
+                    e = {"kind": "tool", "seq": n,
+                         "name": "bash" if name == "Bash" else name,
+                         "cmd": cmd, "result": "", "is_error": False}
+                    events.append(e)
+                    tid = b.get("id")
+                    if tid is not None:
+                        calls[str(tid)] = e
     return events
 
 
