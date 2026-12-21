@@ -940,21 +940,21 @@ def _library_search_path_query(db, query, project, path):
 # ---------------------------------------------------------------- open
 
 def decode_session(path, cache):
-    """Decompress with zstd -dc; LRU cache of the last 8 decoded sessions.
+    """Decode one session log; LRU cache of the last 8 decoded sessions.
 
-    Plain Claude Code logs (path ends with ".jsonl", the source of the
-    claude-code-<stem> cards) are not zstd session logs: they are read as
-    UTF-8 text and parsed with parse_cc_events, which returns the same
-    event shapes as parse_events."""
+    The decoder is picked by where the log comes from, not by the
+    extension (piece B2): zstd session logs (extract.is_zstd_log) and the
+    plain dsh-rs logs (a session.v4.jsonl under the dsh-rs root — same
+    events as dsh) go through parse_events; the remaining plain ".jsonl"
+    files are the Claude Code logs behind the claude-code-<stem> cards,
+    read as UTF-8 text and parsed with parse_cc_events, which returns the
+    same event shapes as parse_events."""
     st = os.stat(path)
     key = (st.st_dev, st.st_ino, st.st_mtime_ns)
     if key in cache:
         cache.move_to_end(key)
         return cache[key]
-    if path.endswith(".jsonl"):
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            events = parse_cc_events(f.read())
-    else:
+    if extract.is_zstd_log(path):
         proc = subprocess.run(
             ["zstd", "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
@@ -964,6 +964,13 @@ def decode_session(path, cache):
                 % (proc.returncode, proc.stderr.decode("utf-8", "replace")[:200])
             )
         events = parse_events(proc.stdout.decode("utf-8", "replace"))
+    else:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        if extract._is_inside(path, extract.dsh_rs_root()):
+            events = parse_events(text)
+        else:
+            events = parse_cc_events(text)
     cache[key] = events
     cache.move_to_end(key)
     while len(cache) > 8:
@@ -1350,6 +1357,18 @@ def library_open(db, sid, query, cache, from_seq=None, at=None):
         "SELECT source, start, end, project, first_message FROM cards WHERE id = ?",
         (sid,),
     ).fetchone()
+    if not row:
+        # A dsh-rs session's card id carries the "dsh-rs-" prefix (extract
+        # .DSH_RS_ID_PREFIX): the id without its prefix opens the dsh-rs
+        # card when no other session has that id. The exact match above
+        # wins first; when nothing matches, the error keeps the original
+        # sid.
+        row = con.execute(
+            "SELECT source, start, end, project, first_message FROM cards WHERE id = ?",
+            (extract.DSH_RS_ID_PREFIX + sid,),
+        ).fetchone()
+        if row:
+            sid = extract.DSH_RS_ID_PREFIX + sid
     if not row:
         return tool_error("unknown session id: %s" % sid)
     source, start, end, project, first_message = row

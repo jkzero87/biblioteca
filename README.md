@@ -183,8 +183,7 @@ python3 src/cli.py open ID [--query Q] [--from-seq N | --at end]  # = library_op
 
 Exit codes: 0 ok, 1 the tool returned an error (its text is printed as-is), 2 wrong
 arguments. The dsh-rs sessions are indexed too (piece B1): their cards carry a
-`dsh-rs-` id prefix, visible in every search line. `library_open` does not read the
-dsh-rs logs yet — the server decodes `.jsonl` sources as Claude Code logs.
+`dsh-rs-` id prefix, visible in every search line.
 
 ## Status and limitations
 

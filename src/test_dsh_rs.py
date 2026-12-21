@@ -36,13 +36,36 @@ Tests:
      back after the turn ends and a refresh (in_progress=0);
   7. rule C on a dsh-rs log: shadowed part searchable, in_progress=2;
   8. the plain reader: is_zstd_log tells the two formats apart and
-     iter_lines reads both.
+      iter_lines reads both.
+
+Piece B2 (2026-12-21): library_open reads the dsh-rs sessions — the
+plain session.v4.jsonl under the dsh-rs root decodes with the dsh path
+(same events), chosen by where the log comes from, not by the extension;
+an id without its "dsh-rs-" prefix opens the dsh-rs card when no other
+session has that id:
+  9. open by id: the dsh-rs session renders like a dsh session (before
+     B2 the plain .jsonl was decoded as a Claude Code log: no events);
+  10. open with a query: the anchor window in dsh event shapes;
+  11. --from-seq paging: the cap cuts after the start event, the trailer
+      names the next seq, chained calls progress, a past-the-end seq is
+      the tool's error;
+  12. --at end: the window ends at the last event, no trailer cuts it;
+  13. a query inside a session with a compaction: the compaction/summary
+      renders no block, the later events anchor;
+  14. the bare session id opens the dsh-rs card when no other session
+      has that id (15);
+  15. the exact id always wins: the same session id in both roots gives
+      two cards and the bare id opens the dsh one;
+  16. regression pin: the dsh (zstd) session's library_open output was
+      saved BEFORE the change and must be byte-identical after it;
+  17. regression pin: the Claude Code session's output likewise.
 
 Hermetic: fixture logs and a fake db in a temp directory; never touches
 data/library.db or the real ~/.local/share/dsh-rs/sessions.
 
 Run: python3 -m pytest src/test_dsh_rs.py -q
 """
+import collections
 import datetime
 import json
 import os
@@ -58,6 +81,7 @@ if SRC not in sys.path:
 
 import build_index
 import extract
+import library_server as L
 import refresh
 import search
 
@@ -456,3 +480,339 @@ def test_plain_log_reader(monkeypatch):
     monkeypatch.setenv("BIBLIOTECA_DSH_RS_ROOT", tmp)
     card = extract.extract_card(plain)
     assert card["id"] == RS_CARD_ID, card["id"]
+
+
+# ---------------------------------------------------------------- piece B2
+
+# Piece B2 (2026-12-21): library_open reads the dsh-rs sessions. A
+# dsh-rs log is a plain session.v4.jsonl under the dsh-rs root — same
+# events as dsh, no zstd — so decode_session must pick the decoder by
+# where the log comes from (extract.is_zstd_log, extract.dsh_rs_root),
+# not by the ".jsonl" extension: an extension test sent every dsh-rs log
+# to parse_cc_events, which found no "user"/"assistant" lines and left
+# the session with no events. And an id without its "dsh-rs-" prefix
+# opens the dsh-rs card when no other session has that id.
+
+B2_RS_ID = "session-bbbbbbbb-0000-0000-0000-000000000002"
+B2_RS_CARD = "dsh-rs-" + B2_RS_ID
+B2_DSH_ID = A_ID
+B2_CC_STEM = "cccc0000-0000-0000-0000-00000000000c"
+
+
+def b2_roots(monkeypatch, tmp_path):
+    """The three fixture roots (empty dsh root, dsh-rs root, CC root) and
+    the patches every piece B2 open test needs: extract.DEFAULT_ROOT, the
+    two env roots, build_index.find_git_repos, READONLY and the budget."""
+    dsh_root = os.path.join(str(tmp_path), "dsh-root")
+    rs_root = os.path.join(str(tmp_path), "dsh-rs-root")
+    cc_root = os.path.join(str(tmp_path), "cc-root")
+    for d in (dsh_root, rs_root, cc_root):
+        os.makedirs(d)
+    monkeypatch.setattr(extract, "DEFAULT_ROOT", dsh_root)
+    monkeypatch.setenv("BIBLIOTECA_DSH_RS_ROOT", rs_root)
+    monkeypatch.setenv("BIBLIOTECA_CC_ROOT", cc_root)
+    monkeypatch.setattr(build_index, "find_git_repos", lambda: [])
+    monkeypatch.setattr(L, "READONLY", True)
+    L._BUDGET.clear()
+    return dsh_root, rs_root, cc_root
+
+
+def b2_refresh(tmp_path):
+    """refresh() the fixture roots into a temp db; returns the db path."""
+    db = os.path.join(str(tmp_path), "library.db")
+    refresh.refresh(db)
+    return db
+
+
+def b2_open(db, sid, query=None, from_seq=None, at=None):
+    """library_open through the server's code path, budget cleared."""
+    L._BUDGET.clear()
+    dbobj = L.Db(db)
+    try:
+        return L.library_open(dbobj, sid, query, collections.OrderedDict(),
+                              from_seq=from_seq, at=at)
+    finally:
+        dbobj.close()
+
+
+def text_of(res):
+    assert res.get("isError") is False, res
+    return res["content"][0]["text"]
+
+
+def b2_rs_log_events():
+    """The small dsh-rs log the open tests share: one completed turn with
+    a user question, an assistant answer and a bash call + result; every
+    event carries its seq (from_seq paging needs it)."""
+    return [
+        session_event(B2_RS_ID),
+        seq_ev(1, "turn/start", T0),
+        seq_user_msg(2, "zzb2rs auto-continue token limit", T0 + 1),
+        seq_assistant_msg(
+            3, "the auto-continue plugin stops at the token limit", T0 + 2),
+        seq_ev(4, "tool/call", T0 + 3,
+               data={"name": "bash",
+                     "arguments": {"command": "echo b2rs-tool"},
+                     "message": {"toolCallId": "c1"}}),
+        seq_ev(5, "tool/result", T0 + 4,
+               data={"message": {"toolCallId": "c1",
+                                 "content": [{"type": "text",
+                                              "text": "b2rs-tool-out"}],
+                                 "isError": False}}),
+        seq_ev(6, "turn/end", T0 + 5),
+    ]
+
+
+def test_open_dsh_rs_session_by_id(monkeypatch, tmp_path):
+    """(9) open by id: the dsh-rs session opens and renders like a dsh
+    session (an outline of its user messages). Before B2 the plain
+    .jsonl was decoded as a Claude Code log: no events, no open."""
+    _dsh_root, rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    path_rs = os.path.join(rs_root, "--tmp-fixtures--", B2_RS_ID,
+                           "session.v4.jsonl")
+    write_plain_log(path_rs, b2_rs_log_events())
+    db = b2_refresh(tmp_path)
+    text = text_of(b2_open(db, B2_RS_CARD))
+    assert text.startswith("[card] %s " % B2_RS_CARD), text
+    assert "[2] [user] zzb2rs auto-continue token limit" in text, text
+
+
+def test_open_dsh_rs_with_query(monkeypatch, tmp_path):
+    """(10) open with a query: the anchor window renders the matching
+    user event, the assistant answer and the tool call + result, in the
+    same shapes a dsh session renders."""
+    _dsh_root, rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    path_rs = os.path.join(rs_root, "--tmp-fixtures--", B2_RS_ID,
+                           "session.v4.jsonl")
+    write_plain_log(path_rs, b2_rs_log_events())
+    db = b2_refresh(tmp_path)
+    text = text_of(b2_open(db, B2_RS_CARD, "auto-continue token limit"))
+    assert "[2] [user] zzb2rs auto-continue token limit" in text, text
+    assert ("[3] [model said \u2014 verify] the auto-continue plugin"
+            " stops at the token limit") in text, text
+    assert "[4] [observed] bash [other]: echo b2rs-tool" in text, text
+    assert "[observed] result: b2rs-tool-out" in text, text
+    assert "next: from_seq=" not in text, text  # nothing past the window
+
+
+def test_open_dsh_rs_from_seq_paging(monkeypatch, tmp_path):
+    """(11) --from-seq paging: a small cap cuts the window after the
+    start event and the trailer names the next seq; chained calls walk
+    the session event by event; a seq past the end is the tool's error."""
+    _dsh_root, rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    path_rs = os.path.join(rs_root, "--tmp-fixtures--", B2_RS_ID,
+                           "session.v4.jsonl")
+    write_plain_log(path_rs, b2_rs_log_events())
+    db = b2_refresh(tmp_path)
+    monkeypatch.setattr(L, "OPEN_CHAR_CAP", 200)
+    text = text_of(b2_open(db, B2_RS_CARD, from_seq=2))
+    assert "[2] [user] zzb2rs auto-continue token limit" in text, text
+    assert "[3] [model said" not in text, text
+    assert "next: from_seq=3 (2 events left" in text, text
+    text = text_of(b2_open(db, B2_RS_CARD, from_seq=3))
+    assert "[3] [model said \u2014 verify] the auto-continue plugin" \
+        in text, text
+    assert "[4] [observed]" not in text, text
+    assert "next: from_seq=4 (1 events left" in text, text
+    text = text_of(b2_open(db, B2_RS_CARD, from_seq=4))
+    assert "[4] [observed] bash [other]: echo b2rs-tool" in text, text
+    assert "[observed] result: b2rs-tool-out" in text, text
+    assert "next: from_seq=" not in text, text
+    res = b2_open(db, B2_RS_CARD, from_seq=99)
+    assert res.get("isError") is True
+    assert "no event with seq >= 99" in res["content"][0]["text"]
+
+
+def test_open_dsh_rs_at_end(monkeypatch, tmp_path):
+    """(12) --at end: the window ENDS at the last event — the whole tail
+    fits under the cap, the last user message and assistant text are
+    there and no trailer cuts anything."""
+    _dsh_root, rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    path_rs = os.path.join(rs_root, "--tmp-fixtures--", B2_RS_ID,
+                           "session.v4.jsonl")
+    write_plain_log(path_rs, [
+        session_event(B2_RS_ID),
+        seq_ev(1, "turn/start", T0),
+        seq_user_msg(2, "zzb2rsend first turn question", T0 + 1),
+        seq_assistant_msg(3, "zzb2rsend first answer", T0 + 2),
+        seq_ev(4, "turn/end", T0 + 3),
+        seq_ev(5, "turn/start", T0 + 4),
+        seq_user_msg(6, "zzb2rsend second turn question", T0 + 5),
+        seq_assistant_msg(7, "zzb2rsend last answer", T0 + 6),
+        seq_ev(8, "tool/call", T0 + 7,
+               data={"name": "bash",
+                     "arguments": {"command": "echo b2send-tail"},
+                     "message": {"toolCallId": "c9"}}),
+        seq_ev(9, "tool/result", T0 + 8,
+               data={"message": {"toolCallId": "c9",
+                                 "content": [{"type": "text",
+                                              "text": "b2send-tail-out"}],
+                                 "isError": False}}),
+        seq_ev(10, "turn/end", T0 + 9),
+    ])
+    db = b2_refresh(tmp_path)
+    text = text_of(b2_open(db, B2_RS_CARD, at="end"))
+    assert "[6] [user] zzb2rsend second turn question" in text, text
+    assert "[7] [model said \u2014 verify] zzb2rsend last answer" in text
+    assert "[8] [observed] bash [other]: echo b2send-tail" in text, text
+    assert "[observed] result: b2send-tail-out" in text, text
+    assert "next: from_seq=" not in text, text
+    # the window ends at the last event: the tool result is the last line
+    assert text.rstrip("\n").endswith("[observed] result: b2send-tail-out")
+
+
+def test_open_dsh_rs_query_inside_compacted_session(monkeypatch, tmp_path):
+    """(13) a query inside a session that contains a compaction: the
+    compaction/summary event renders no block, the events after it are
+    found and anchored like in any dsh session."""
+    _dsh_root, rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    path_rs = os.path.join(rs_root, "--tmp-fixtures--", B2_RS_ID,
+                           "session.v4.jsonl")
+    write_plain_log(path_rs, [
+        session_event(B2_RS_ID),
+        seq_ev(1, "turn/start", T0),
+        seq_user_msg(2, "zzb2compact early turn question", T0 + 1),
+        seq_ev(3, "turn/end", T0 + 2),
+        compaction_summary(4, T0 + 3, [1, 2, 3]),
+        checkpoint_msg(5, T0 + 4),
+        seq_ev(6, "turn/start", T0 + 5),
+        seq_user_msg(7, "zzb2compact later turn question", T0 + 6),
+        seq_assistant_msg(
+            8, "zzb2compact later answer after the compaction", T0 + 7),
+        seq_ev(9, "turn/end", T0 + 8),
+    ])
+    db = b2_refresh(tmp_path)
+    con = sqlite3.connect(db)
+    assert con.execute(
+        "SELECT in_progress FROM indexed_logs").fetchone() == (0,)
+    con.close()
+    text = text_of(b2_open(db, B2_RS_CARD, "zzb2compact later"))
+    assert "[7] [user] zzb2compact later turn question" in text, text
+    assert ("[8] [model said \u2014 verify] zzb2compact later answer"
+            " after the compaction") in text, text
+    # the compaction/summary event is bookkeeping: it renders no block
+    assert "[4] " not in text, text
+    # the window is the anchor and its neighbours: the early question
+    # stays out of it (it is only the card's first: in the header)
+    assert "[2] [user] zzb2compact early turn question" not in text, text
+
+
+def test_open_dsh_rs_id_without_prefix(monkeypatch, tmp_path):
+    """(14) the id without its "dsh-rs-" prefix opens the dsh-rs card
+    when no other session has that id; an id no session has still
+    errors."""
+    _dsh_root, rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    path_rs = os.path.join(rs_root, "--tmp-fixtures--", B2_RS_ID,
+                           "session.v4.jsonl")
+    write_plain_log(path_rs, b2_rs_log_events())
+    db = b2_refresh(tmp_path)
+    text = text_of(b2_open(db, B2_RS_ID))
+    assert text.startswith("[card] %s " % B2_RS_CARD), text
+    res = b2_open(db, "session-zzzzzzzz-0000-0000-0000-00000000000z")
+    assert res.get("isError") is True
+    assert "unknown session id" in res["content"][0]["text"]
+
+
+def test_open_exact_id_wins_over_dsh_rs_prefix(monkeypatch, tmp_path):
+    """(15) when another session HAS that id — the same session id under
+    both roots, one card each — the bare id opens the exact-match dsh
+    card, never the dsh-rs one."""
+    dsh_root, rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    d = os.path.join(dsh_root, "--tmp-fixtures--", A_ID)
+    os.makedirs(d)
+    write_log(os.path.join(d, "session.v4.jsonl.zstd"),
+              [session_event(A_ID)] + completed_turn("zzb2exact dsh side", T0))
+    r = os.path.join(rs_root, "--tmp-fixtures--", A_ID)
+    write_plain_log(os.path.join(r, "session.v4.jsonl"),
+                    [session_event(A_ID)] + completed_turn(
+                        "zzb2exact rs side", T0 + 100))
+    db = b2_refresh(tmp_path)
+    text = text_of(b2_open(db, A_ID))
+    assert text.startswith("[card] %s " % A_ID), text
+    assert "zzb2exact dsh side" in text, text
+    assert "zzb2exact rs side" not in text, text
+
+
+# The pins below are the library_open texts of one dsh and one Claude
+# Code session, saved BEFORE piece B2 (scratch/b2_before.txt, captured
+# from the code at HEAD b158d6a). The change must not touch either path:
+# the zstd logs keep decode_session's zstd branch, the CC logs keep the
+# plain .jsonl branch that is not under the dsh-rs root.
+
+B2_DSH_OUTLINE = '[card] session-aaaaaaaa-0000-0000-0000-000000000001  2025-12-03T17:13:20 -> 2025-12-03T17:13:20  project=orphan  first: zzb2pin dsh hello  (times: America/Bogota)\n[2] [user] zzb2pin dsh hello\n'
+
+B2_DSH_QUERY = '[card] session-aaaaaaaa-0000-0000-0000-000000000001  2025-12-03T17:13:20 -> 2025-12-03T17:13:20  project=orphan  first: zzb2pin dsh hello  (times: America/Bogota)\n[2] [user] zzb2pin dsh hello\n[3] [model said — verify] zzb2pin dsh answer\n[4] [observed] bash [other]: echo b2pin-out\n[observed] result: b2pin-out\n'
+
+B2_CC_OUTLINE = '[card] claude-code-cccc0000-0000-0000-0000-00000000000c  2025-12-03T17:13:20 -> 2025-12-03T17:13:21  project=orphan  first: zzb2cc pin the decoder  (times: America/Bogota)\n[1] [user] zzb2cc pin the decoder\n'
+
+B2_CC_QUERY = '[card] claude-code-cccc0000-0000-0000-0000-00000000000c  2025-12-03T17:13:20 -> 2025-12-03T17:13:21  project=orphan  first: zzb2cc pin the decoder  (times: America/Bogota)\n[1] [user] zzb2cc pin the decoder\n[2] [model said — verify] the decoder branches on the source\n'
+
+
+def _b2_dsh_pin_events():
+    """The dsh (zstd) fixture log of the pin: one completed turn with a
+    user question, an assistant answer and a bash call + result."""
+    return [
+        session_event(B2_DSH_ID),
+        {"type": "turn/start", "seq": 1, "time": T0},
+        {"type": "user/message", "seq": 2, "time": T0 + 1,
+         "data": {"source": {"kind": "user"},
+                  "content": [{"type": "text", "text": "zzb2pin dsh hello"}]}},
+        {"type": "assistant/message", "seq": 3, "time": T0 + 2,
+         "data": {"message": {"role": "assistant",
+                              "content": [{"type": "text",
+                                           "text": "zzb2pin dsh answer"}]}}},
+        {"type": "tool/call", "seq": 4, "time": T0 + 3,
+         "data": {"name": "bash", "arguments": {"command": "echo b2pin-out"},
+                  "message": {"toolCallId": "c1"}}},
+        {"type": "tool/result", "seq": 5, "time": T0 + 4,
+         "data": {"message": {"toolCallId": "c1",
+                              "content": [{"type": "text",
+                                           "text": "b2pin-out"}],
+                              "isError": False}}},
+        {"type": "turn/end", "seq": 6, "time": T0 + 5},
+    ]
+
+
+def _b2_cc_pin_events():
+    """The Claude Code fixture log of the pin: one user turn and one
+    assistant turn, ISO timestamps (the CC parser reads them)."""
+    return [
+        {"type": "user", "timestamp": "2025-12-03T22:13:20Z",
+         "message": {"role": "user",
+                     "content": "zzb2cc pin the decoder"}},
+        {"type": "assistant", "timestamp": "2025-12-03T22:13:21Z",
+         "message": {"role": "assistant", "content": [
+             {"type": "text",
+              "text": "the decoder branches on the source"}]}},
+    ]
+
+
+def test_open_dsh_session_output_unchanged(monkeypatch, tmp_path):
+    """(16) regression pin: the dsh (zstd) session's library_open output
+    was saved BEFORE piece B2 — the zstd path is untouched, so the text
+    must be byte-identical after the change."""
+    dsh_root, _rs_root, _cc_root = b2_roots(monkeypatch, tmp_path)
+    d = os.path.join(dsh_root, "--tmp-fixtures--", B2_DSH_ID)
+    os.makedirs(d)
+    write_log(os.path.join(d, "session.v4.jsonl.zstd"),
+              _b2_dsh_pin_events())
+    db = b2_refresh(tmp_path)
+    assert text_of(b2_open(db, B2_DSH_ID)) == B2_DSH_OUTLINE
+    assert text_of(b2_open(db, B2_DSH_ID, "zzb2pin")) == B2_DSH_QUERY
+
+
+def test_open_cc_session_output_unchanged(monkeypatch, tmp_path):
+    """(17) regression pin: the Claude Code session's library_open output
+    was saved BEFORE piece B2 — the CC path is untouched, so the text
+    must be byte-identical after the change."""
+    _dsh_root, _rs_root, cc_root = b2_roots(monkeypatch, tmp_path)
+    d = os.path.join(cc_root, "--tmp-fixtures--")
+    os.makedirs(d)
+    with open(os.path.join(d, B2_CC_STEM + ".jsonl"), "w",
+              encoding="utf-8") as f:
+        for ev in _b2_cc_pin_events():
+            f.write(json.dumps(ev) + "\n")
+    db = b2_refresh(tmp_path)
+    sid = "claude-code-" + B2_CC_STEM
+    assert text_of(b2_open(db, sid)) == B2_CC_OUTLINE
+    assert text_of(b2_open(db, sid, "zzb2cc")) == B2_CC_QUERY
