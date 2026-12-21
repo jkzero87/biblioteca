@@ -400,7 +400,8 @@ def seed_indexed_logs(con):
     one library_search call (2026-12-14: over the 10 s tool timeout).
     refresh() re-indexes a log when its path is missing from indexed_logs or
     its size/mtime differ (src/refresh.py:136-143), against the paths of
-    extract.find_logs(extract.DEFAULT_ROOT, []) and extract_cc.find_cc_logs():
+    extract.find_logs_all([]) — the dsh root and the dsh-rs root, piece B1 —
+    and extract_cc.find_cc_logs():
     the same discovery is used here, so the seeded paths are exactly the ones
     refresh() compares. One row per card whose log is on disk: path = card
     source, session_id = card id, size/mtime = os.stat now, indexed_at = now
@@ -416,7 +417,7 @@ def seed_indexed_logs(con):
     """
     import refresh  # lazy: refresh imports build_index (circular at top level)
 
-    logs = set(extract.find_logs(extract.DEFAULT_ROOT, []))
+    logs = set(extract.find_logs_all([]))
     cc_logs = extract_cc.find_cc_logs()
     cc_paths = set(cc_logs)
     con.execute(refresh.INDEXED_SCHEMA)

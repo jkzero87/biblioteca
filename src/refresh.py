@@ -37,6 +37,11 @@ Claude Code session logs (extract_cc.find_cc_logs, task 9.2) go through the
 same indexed_logs size/mtime check, but are read plain (no zstd) and without
 the turn cutoff: their .jsonl logs carry no turn/end events.
 
+dsh-rs session logs (piece B1, extract.find_dsh_rs_logs) go through the
+same dsh pipeline — same turn cutoff and rules A/C, and their cards carry
+the "dsh-rs-" id prefix so the reader sees where the session came from —
+but are read plain: their logs are session.v4.jsonl files, not zstd.
+
 Stdlib only; log files are read-only (decompressed with the zstd CLI via
 extract.iter_lines). n_new_files is exact when the batch is the whole
 library (full rebuild) and approximate otherwise: the reference path set
@@ -100,7 +105,7 @@ def _cutoff_lines(path, timeout=ZSTD_TIMEOUT):
 
     A turn is completed by a turn/end event that followed a user message
     (user/message events with any source kind). `lines` is None when the log
-    has no completed turn, or when the zstd stream does not reach EOF within
+    has no completed turn, or when the stream does not reach EOF within
     `timeout` seconds (the session is still being written): either way the
     session is left out and the next refresh retries it.
 
@@ -112,53 +117,80 @@ def _cutoff_lines(path, timeout=ZSTD_TIMEOUT):
     the complete line list when the stream reached EOF, None when it timed
     out (no reliable event list): rule C reads it to find the
     compacted-away events of a running session.
+
+    Piece B1: dsh-rs logs are plain JSONL (session.v4.jsonl, no zstd).
+    They are read directly instead of through `zstd -dc` and follow the
+    same rules; a plain read cannot block the way a live zstd stream can,
+    but the timeout guard stays for a log being written mid-read.
     """
-    proc = subprocess.Popen(
-        ["zstd", "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
+    plain = not extract.is_zstd_log(path)
+    proc = None
+    if plain:
+        def stream():
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    yield raw
+    else:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", path], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE
+        )
+
+        def stream():
+            for raw in proc.stdout:
+                yield raw.decode("utf-8", "replace")
     lines = []
     state = {"pending": False, "last": None,
              "last_start": None, "last_end": None}
+    error = []
 
     def consume():
-        for raw in proc.stdout:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line:
-                continue
-            lines.append(line)
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            et = ev.get("type")
-            if et == "user/message":
-                state["pending"] = True
-            elif et == "turn/start":
-                state["last_start"] = len(lines) - 1
-            elif et == "turn/end":
-                state["last_end"] = len(lines) - 1
-                if state["pending"]:
-                    state["last"] = len(lines) - 1
-                state["pending"] = False
+        try:
+            for raw in stream():
+                line = raw.strip()
+                if not line:
+                    continue
+                lines.append(line)
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                et = ev.get("type")
+                if et == "user/message":
+                    state["pending"] = True
+                elif et == "turn/start":
+                    state["last_start"] = len(lines) - 1
+                elif et == "turn/end":
+                    state["last_end"] = len(lines) - 1
+                    if state["pending"]:
+                        state["last"] = len(lines) - 1
+                    state["pending"] = False
+        except Exception as exc:
+            error.append(exc)
 
     worker = threading.Thread(target=consume, daemon=True)
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        proc.kill()
-        worker.join()
+        if proc is not None:
+            proc.kill()
+            worker.join()
+            proc.stdout.close()
+            proc.stderr.close()
+        # stream never reached EOF: no reliable full read for rule C
+        # (the plain reader is a daemon thread: it finishes on its own)
+        return None, _in_progress(state), None
+    if proc is not None:
+        rc = proc.wait()
+        err = proc.stderr.read().decode("utf-8", "replace").strip()[:200]
         proc.stdout.close()
         proc.stderr.close()
-        # stream never reached EOF: no reliable full read for rule C
-        return None, _in_progress(state), None
-    rc = proc.wait()
-    err = proc.stderr.read().decode("utf-8", "replace").strip()[:200]
-    proc.stdout.close()
-    proc.stderr.close()
-    if rc != 0:
-        raise RuntimeError("zstd exit %d: %s" % (rc, err))
+        if rc != 0:
+            raise RuntimeError("zstd exit %d: %s" % (rc, err))
+    if error:
+        raise error[0]
     last = state["last"]
     if last is None:
         return None, _in_progress(state), lines
@@ -228,7 +260,10 @@ def refresh(db=DB_PATH):
     server) catch them.
     """
     t0 = time.perf_counter()
-    logs = extract.find_logs(extract.DEFAULT_ROOT, [])
+    # Every dsh-format root (piece B1): the dsh root first, then the dsh-rs
+    # root; a missing dsh-rs root is skipped in silence. find_logs_all calls
+    # find_logs by global name, so tests that patch it still intercept.
+    logs = extract.find_logs_all([])
     # Claude Code session logs (task 9.2): same indexed_logs size/mtime
     # check below; a missing BIBLIOTECA_CC_ROOT is skipped silently.
     cc_logs = extract_cc.find_cc_logs()

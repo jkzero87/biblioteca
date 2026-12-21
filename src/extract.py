@@ -106,6 +106,27 @@ import sys
 from collections import OrderedDict
 
 DEFAULT_ROOT = os.path.expanduser("~/.local/share/deepseek-harness/sessions")
+# Piece B1 (2026-12-21): dsh-rs keeps its sessions in its own root,
+# written to follow dsh's log format (same events, same
+# workspace/session-*/ layout) but as plain session.v4.jsonl files — no
+# zstd, no session.lock. BIBLIOTECA_DSH_RS_ROOT overrides it at call
+# time, like extract_cc.cc_root; tests point it at a temp dir (conftest).
+DSH_RS_DEFAULT_ROOT = os.path.expanduser("~/.local/share/dsh-rs/sessions")
+DSH_RS_ID_PREFIX = "dsh-rs-"
+
+
+def dsh_rs_root():
+    """The dsh-rs sessions root: $BIBLIOTECA_DSH_RS_ROOT or the default
+    (read at call time, like extract_cc.cc_root)."""
+    return os.environ.get("BIBLIOTECA_DSH_RS_ROOT") or DSH_RS_DEFAULT_ROOT
+
+
+def _is_inside(path, root):
+    """True when path is inside the root directory (component-wise:
+    '/tmp/x' is not inside '/tmp/xy')."""
+    return path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 FILE_TOOLS = {"read", "write", "edit"}
 WRITE_TOOLS = {"write", "edit"}
 MAX_FILES = 40
@@ -214,8 +235,74 @@ def find_logs(root, excludes):
     return logs
 
 
+def find_dsh_rs_logs(root=None, excludes=()):
+    """The dsh-rs session logs (piece B1): the same discovery as find_logs
+    — workspace dirs, session-* dirs — but the log file is the plain
+    session.v4.jsonl dsh-rs writes (no zstd). A missing root is skipped in
+    silence, like a missing Claude Code root (extract_cc.find_cc_logs)."""
+    if root is None:
+        root = dsh_rs_root()
+    if not os.path.isdir(root):
+        return []
+    logs = []
+    for ws in sorted(os.listdir(root)):
+        wdir = os.path.join(root, ws)
+        if not os.path.isdir(wdir):
+            continue
+        for name in sorted(os.listdir(wdir)):
+            if not name.startswith("session-"):
+                continue
+            path = os.path.join(wdir, name, "session.v4.jsonl")
+            if not os.path.isfile(path):
+                continue
+            if any(name.startswith(x) for x in excludes):
+                continue
+            logs.append(path)
+    return logs
+
+
+def find_logs_all(excludes):
+    """Every dsh-format session log to index (piece B1): the dsh root
+    first, then the dsh-rs root, deduped by path. This is the discovery
+    every indexing site uses (extract.main default, refresh,
+    build_index.seed_indexed_logs), so the dsh-rs sessions are indexed
+    everywhere find_logs was. A missing dsh-rs root is skipped in silence.
+    find_logs is looked up as a global by name, so tests that patch it
+    (test_rebuild_preserves_access) still intercept this call."""
+    logs = find_logs(DEFAULT_ROOT, excludes)
+    out = list(logs)
+    seen = set(out)
+    for path in find_dsh_rs_logs(None, excludes):
+        if path not in seen:
+            seen.add(path)
+            out.append(path)
+    return out
+
+
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def is_zstd_log(path):
+    """True when path starts with the zstd magic bytes. dsh logs are
+    zstd-compressed (session.v4.jsonl.zstd); dsh-rs logs are plain
+    JSONL (session.v4.jsonl) — piece B1 readers branch on this."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == ZSTD_MAGIC
+    except OSError:
+        return False
+
+
 def iter_lines(path):
-    """Yield decoded non-empty lines; raises on zstd failure."""
+    """Yield decoded non-empty lines; raises on zstd failure. Plain logs
+    (dsh-rs, piece B1) are read directly; zstd logs go through the CLI."""
+    if not is_zstd_log(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if line:
+                    yield line
+        return
     proc = subprocess.Popen(
         ["zstd", "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
@@ -681,12 +768,22 @@ def extract_card(path, lines=None):
         # stable id derived from the session directory (session-<uuid>) when the log has no session event
         base = os.path.basename(os.path.dirname(path))
         card["id"] = base if base.startswith("session-") else card["id"]
+    # Piece B1: dsh-rs sessions are told apart from dsh sessions by the id
+    # prefix, the way Claude Code cards carry "claude-code-" (extract_cc):
+    # the reader sees the origin in every search line and in the open
+    # header. Origin is the root the log was found under, so the prefix is
+    # applied here — wherever the card is extracted from (extract.main,
+    # refresh) — and never by the callers. The same session id under both
+    # roots therefore gives two distinct cards, never a duplicate id.
+    if card["id"] and not card["id"].startswith(DSH_RS_ID_PREFIX) \
+            and _is_inside(path, dsh_rs_root()):
+        card["id"] = DSH_RS_ID_PREFIX + card["id"]
     return card
 
 
 def main():
     excludes = []
-    root = DEFAULT_ROOT
+    root = None  # --root overrides the dsh root; without it: both roots
     out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "cards.jsonl")
     args = sys.argv[1:]
     i = 0
@@ -701,7 +798,14 @@ def main():
             i += 1
             out = args[i]
         i += 1
-    logs = find_logs(root, excludes)
+    if root is not None:
+        # --root names one root explicitly: index only it
+        logs = find_logs(root, excludes)
+    else:
+        # Piece B1: by default every dsh-format root is indexed — the dsh
+        # root first, then the dsh-rs root (a missing dsh-rs root is
+        # skipped in silence).
+        logs = find_logs_all(excludes)
     # Claude Code session logs (task 9.2): plain .jsonl files, indexed with
     # the same card fields. A missing BIBLIOTECA_CC_ROOT is skipped silently.
     import extract_cc

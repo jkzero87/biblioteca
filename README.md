@@ -168,6 +168,24 @@ server modules into a temp tree and starts the server there; the real
 `data/` (`cards.jsonl`, `library.db`) is git-ignored and never committed
 ([`reports/phase-2-cards.md:75`](reports/phase-2-cards.md)).
 
+## Command line
+
+`src/cli.py` is a read-only command line for the library: it calls the same
+`dispatch()` as the MCP server, so its output is the same text `library_search` and
+`library_open` return. It opens the database read-only — no counters, no refresh, no
+tree update, no lock or status files — so it works with the repository mounted
+read-only.
+
+```bash
+python3 src/cli.py search [QUERY] [--path DIR] [--project NAME]   # = library_search
+python3 src/cli.py open ID [--query Q] [--from-seq N | --at end]  # = library_open
+```
+
+Exit codes: 0 ok, 1 the tool returned an error (its text is printed as-is), 2 wrong
+arguments. The dsh-rs sessions are indexed too (piece B1): their cards carry a
+`dsh-rs-` id prefix, visible in every search line. `library_open` does not read the
+dsh-rs logs yet — the server decodes `.jsonl` sources as Claude Code logs.
+
 ## Status and limitations
 
 - **Phases 0–5 done and measured** ([`docs/plan.md:13-62`](docs/plan.md)): mechanical
